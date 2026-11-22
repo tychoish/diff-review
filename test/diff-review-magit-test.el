@@ -41,9 +41,7 @@ and nothing loaded: with this package's autoloads, when FORM is not about
   (should-not (diff-review-magit-test--fresh '(progn (require 'diff-review) (featurep 'magit)))))
 
 (ert-deftest diff-review-magit-test-mode-before-magit ()
-  "The mode, turned on before magit loads, loads none of it; once magit
-loads, the section joins magit's default sections and `d v' is the review.
-Turned off again before magit loads, it leaves nothing behind."
+  "The mode turns on the worktrees section and `d v' review in magit."
   (should (equal (diff-review-magit-test--fresh
                   '(progn
                      (diff-review-magit-mode)
@@ -52,7 +50,7 @@ Turned off again before magit loads, it leaves nothing behind."
                            (car (last magit-status-sections-hook))
                            (eq (transient-get-suffix 'magit-diff "v")
                                (transient-get-suffix 'magit-diff 'diff-review-magit-commits)))))
-                 '(nil magit-insert-status-headers diff-review-magit-insert-worktrees t)))
+                 '(t magit-insert-status-headers diff-review-magit-insert-worktrees t)))
   (should (equal (diff-review-magit-test--fresh
                   '(progn
                      (diff-review-magit-mode)

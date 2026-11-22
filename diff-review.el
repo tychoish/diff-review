@@ -2349,8 +2349,9 @@ Set it before Evil or this package loads; nil leaves Evil untouched."
 (declare-function evil-set-initial-state "evil-core")
 (declare-function evil-define-key* "evil-core")
 
-(with-eval-after-load 'evil
-  (when diff-review-evil-keys
+(defun diff-review--setup-evil (&optional _file)
+  "Configure Evil keys for diff-review if `evil' is loaded."
+  (when (and diff-review-evil-keys (featurep 'evil))
     (dolist (mode '(diff-review-mode diff-review-sidebar-mode))
       (evil-set-initial-state mode 'normal))
     (dolist (map (list diff-review-mode-map diff-review-sidebar-mode-map))
@@ -2367,7 +2368,12 @@ Set it before Evil or this package loads; nil leaves Evil untouched."
         "C" #'diff-review-request-changes
         "q" (if (eq map diff-review-sidebar-mode-map)
                 #'diff-review-toggle-sidebar
-              #'diff-review-quit)))))
+              #'diff-review-quit)))
+    (remove-hook 'after-load-functions #'diff-review--setup-evil)))
+
+(if (featurep 'evil)
+    (diff-review--setup-evil)
+  (add-hook 'after-load-functions #'diff-review--setup-evil))
 
 ;;;; Creating a review
 

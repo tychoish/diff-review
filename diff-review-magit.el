@@ -18,23 +18,20 @@
 ;; `diff-review-magit-commits' reviews the commits selected in any magit
 ;; buffer, in a file of their own that every worktree shares.
 ;;
-;; Both are opt-in, behind one switch, which loads no magit:
+;; Both are opt-in, behind one switch:
 ;;
 ;;   (diff-review-magit-mode)
 ;;
 ;; It adds the section to magit-status and `v' "Review" to the `magit-diff'
 ;; transient, `d v'.  For one half alone:
 ;;
-;;   (with-eval-after-load 'magit
-;;     (add-hook 'magit-status-sections-hook #'diff-review-magit-insert-worktrees t))
-;;   (with-eval-after-load 'magit
-;;     (transient-append-suffix 'magit-diff 'magit-stash-show
-;;       '("v" "Review" diff-review-magit-commits)))
+;;   (add-hook 'magit-status-sections-hook #'diff-review-magit-insert-worktrees t)
+;;   (transient-append-suffix 'magit-diff 'magit-stash-show
+;;     '("v" "Review" diff-review-magit-commits))
 
 ;;; Code:
 
-;; magit-section only: the mode must be safe to turn on before magit loads,
-;; and the rest runs in magit's buffers, where magit is loaded.
+(require 'magit)
 (require 'magit-section)
 (require 'diff-review)
 
@@ -176,29 +173,21 @@ reopens with its marks from any worktree, and a branch's review stays
   "Reviews in magit: the worktrees section in magit-status, and `d v'.
 `diff-review-magit-insert-worktrees' joins `magit-status-sections-hook',
 and `diff-review-magit-commits' the `magit-diff' transient as `v'
-\"Review\".  Safe to turn on before magit loads, which it waits for."
+\"Review\"."
   :global t
   :group 'diff-review
-  ;; Not before magit loads: an add-hook would bind the hook first, and
-  ;; magit's defcustom would leave out its default sections.  The mode's
-  ;; value is read then, so turning it off meanwhile leaves nothing added.
-  (with-eval-after-load 'magit (diff-review-magit--sync))
-  (with-eval-after-load 'magit-diff (diff-review-magit--sync)))
+  (diff-review-magit--sync))
 
 (defun diff-review-magit--sync ()
   "Add the section and the suffix to magit, or remove them, per the mode."
   (if diff-review-magit-mode
       (progn
-        (when (boundp 'magit-status-sections-hook)
-          (add-hook 'magit-status-sections-hook #'diff-review-magit-insert-worktrees t))
-        (when (and (fboundp 'transient-append-suffix)
-                   (get 'magit-diff 'transient--prefix))
+        (add-hook 'magit-status-sections-hook #'diff-review-magit-insert-worktrees t)
+        (when (get 'magit-diff 'transient--prefix)
           (transient-append-suffix 'magit-diff 'magit-stash-show
             '("v" "Review" diff-review-magit-commits))))
-    (when (boundp 'magit-status-sections-hook)
-      (remove-hook 'magit-status-sections-hook #'diff-review-magit-insert-worktrees))
-    (when (and (fboundp 'transient-remove-suffix)
-               (get 'magit-diff 'transient--prefix))
+    (remove-hook 'magit-status-sections-hook #'diff-review-magit-insert-worktrees)
+    (when (get 'magit-diff 'transient--prefix)
       (transient-remove-suffix 'magit-diff 'diff-review-magit-commits))))
 
 (provide 'diff-review-magit)
