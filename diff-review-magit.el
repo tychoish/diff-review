@@ -182,17 +182,24 @@ and `diff-review-magit-commits' the `magit-diff' transient as `v'
   ;; Not before magit loads: an add-hook would bind the hook first, and
   ;; magit's defcustom would leave out its default sections.  The mode's
   ;; value is read then, so turning it off meanwhile leaves nothing added.
-  (with-eval-after-load 'magit (diff-review-magit--sync)))
+  (with-eval-after-load 'magit (diff-review-magit--sync))
+  (with-eval-after-load 'magit-diff (diff-review-magit--sync)))
 
 (defun diff-review-magit--sync ()
   "Add the section and the suffix to magit, or remove them, per the mode."
   (if diff-review-magit-mode
       (progn
-        (add-hook 'magit-status-sections-hook #'diff-review-magit-insert-worktrees t)
-        (transient-append-suffix 'magit-diff 'magit-stash-show
-          '("v" "Review" diff-review-magit-commits)))
-    (remove-hook 'magit-status-sections-hook #'diff-review-magit-insert-worktrees)
-    (transient-remove-suffix 'magit-diff 'diff-review-magit-commits)))
+        (when (boundp 'magit-status-sections-hook)
+          (add-hook 'magit-status-sections-hook #'diff-review-magit-insert-worktrees t))
+        (when (and (fboundp 'transient-append-suffix)
+                   (get 'magit-diff 'transient--prefix))
+          (transient-append-suffix 'magit-diff 'magit-stash-show
+            '("v" "Review" diff-review-magit-commits))))
+    (when (boundp 'magit-status-sections-hook)
+      (remove-hook 'magit-status-sections-hook #'diff-review-magit-insert-worktrees))
+    (when (and (fboundp 'transient-remove-suffix)
+               (get 'magit-diff 'transient--prefix))
+      (transient-remove-suffix 'magit-diff 'diff-review-magit-commits))))
 
 (provide 'diff-review-magit)
 ;;; diff-review-magit.el ends here
