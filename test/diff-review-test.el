@@ -12,6 +12,7 @@
 (require 'ert)
 (require 'diff-review)
 (require 'hl-line)
+(require 'tramp)
 
 (defun diff-review-test--git (&rest args)
   (with-temp-buffer
@@ -73,6 +74,73 @@ The repository has two commits and a dirty worktree touching two files."
 (defun diff-review-test--same-file-p (a b)
   "Whether paths A and B name one file, through symlinks."
   (equal (directory-file-name (file-truename a)) (directory-file-name (file-truename b))))
+
+;;;; Git paths belong to the host that ran Git
+
+(defmacro diff-review-test--with-remote-paths (&rest body)
+  "Run BODY for SSH and RPC `prefix' values, without connecting."
+  (declare (indent 0))
+  `(let ((tramp-methods
+          (cons (cons "rpc" (cdr (assoc "ssh" tramp-methods))) tramp-methods)))
+     (dolist (prefix '("/ssh:example.test:" "/rpc:example.test:"))
+       ,@body)))
+
+(ert-deftest diff-review-test-remote-toplevel ()
+  "A host-local Git root keeps the connection, even from a subdirectory."
+  (diff-review-test--with-remote-paths
+    (let ((directory (concat prefix "/work/repo/sub/")))
+      (cl-letf (((symbol-function 'process-file)
+                 (lambda (_program _input _output _display &rest args)
+                   (should (equal default-directory directory))
+                   (should (equal args '("rev-parse" "--show-toplevel")))
+                   (insert "/work/repo\n")
+                   0)))
+        (should (equal (diff-review--toplevel directory)
+                       (concat prefix "/work/repo/")))))))
+
+(ert-deftest diff-review-test-remote-common-dir ()
+  "Absolute and relative shared gitdirs are resolved on the remote host."
+  (diff-review-test--with-remote-paths
+    (dolist (gitdir '("/work/main/.git" "../main/.git"))
+      (let ((root (concat prefix "/work/linked/")))
+        (cl-letf (((symbol-function 'process-file)
+                   (lambda (_program _input _output _display &rest args)
+                     (should (equal default-directory root))
+                     (should (equal args '("rev-parse" "--git-common-dir")))
+                     (insert gitdir "\n")
+                     0))
+                  ((symbol-function 'file-truename)
+                   (lambda (path)
+                     (should (equal path (concat prefix "/work/main/.git")))
+                     path)))
+          (should (equal (diff-review--common-dir root)
+                         (concat prefix "/work/main/.git/"))))))))
+
+(ert-deftest diff-review-test-remote-worktrees ()
+  "Worktree paths keep their host and the parser keeps branch metadata."
+  (diff-review-test--with-remote-paths
+    (let ((root (concat prefix "/work/linked/")))
+      (cl-letf (((symbol-function 'process-file)
+                 (lambda (_program _input _output _display &rest args)
+                   (should (equal default-directory root))
+                   (should (equal args '("worktree" "list" "--porcelain")))
+                   (insert "worktree /work/main\nHEAD abc\nbranch refs/heads/main\n\n"
+                           "worktree /work/linked\nHEAD def\ndetached\nlocked testing\n\n")
+                   0)))
+        (let ((worktrees (diff-review--worktrees root)))
+          (should (equal (plist-get (car worktrees) :path)
+                         (concat prefix "/work/main/")))
+          (should (equal (plist-get (car worktrees) :branch) "main"))
+          (should (equal (plist-get (cadr worktrees) :path) root))
+          (should (equal (plist-get (cadr worktrees) :head) "def"))
+          (should-not (plist-get (cadr worktrees) :branch))
+          (should (equal (plist-get (cadr worktrees) :locked) "testing")))))))
+
+(ert-deftest diff-review-test-remote-missing-root ()
+  "A failed Git query still reports no repository."
+  (diff-review-test--with-remote-paths
+    (cl-letf (((symbol-function 'process-file) (lambda (&rest _) 128)))
+      (should-not (diff-review--toplevel (concat prefix "/outside/"))))))
 
 (defun diff-review-test--open (repo &optional name base head)
   "Visit review NAME in REPO in the selected window, and settle the sidebar."
@@ -802,6 +870,21 @@ the hunks keep their overlays, removed lines and moves."
         (should (string-match-p "\"nope\".*\"base\".*diff-review-default-base"
                                 (cadr err)))))))
 
+(ert-deftest diff-review-test-hunks-ignore-external-diff-and-color ()
+  "External diff drivers and forced color do not break hunk parsing."
+  (diff-review-test--with-repo
+    (diff-review-test--git "config" "diff.external" "false")
+    (diff-review-test--git "config" "color.diff" "always")
+    (let ((review (diff-review-test--open repo)))
+      (diff-review-next-file)
+      (with-current-buffer (window-buffer)
+        (should (equal diff-review--hunks '((:line 1 :count 1 :removed ("y"))))))
+      (with-current-buffer review
+        (should (equal (diff-review--hunks-between
+                        (diff-review--git "rev-parse" "HEAD~1:a.txt")
+                        (diff-review--git "rev-parse" "HEAD:a.txt"))
+                       '((2 1 1) (3 0 1))))))))
+
 ;; Evil's keys are set when it loads, once per Emacs, so each case runs in
 ;; a child Emacs with this one's load path.
 (defun diff-review-test--evil (form)
@@ -892,6 +975,13 @@ the hunks keep their overlays, removed lines and moves."
       (diff-review-delete-comment)
       (should (null (diff-review--thread-overlays)))
       (should (equal (gethash "comments" (diff-review-test--review-json repo)) [])))))
+
+(ert-deftest diff-review-test-buffer-blob-ignores-git-warnings ()
+  "A warning git prints while hashing a file buffer stays out of its blob."
+  (diff-review-test--with-repo
+    (diff-review-test--git "config" "core.autocrlf" "true")   ; LF text makes git warn
+    (diff-review-test--at-a repo)
+    (should (string-match-p "\\`[0-9a-f]\\{40\\}\\'" (diff-review--buffer-blob)))))
 
 (ert-deftest diff-review-test-only-the-thread-at-point-is-open ()
   "A thread draws open while point is on its lines or just under, else as one line."
