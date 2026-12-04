@@ -1181,6 +1181,22 @@ Redrawing after a write keeps each file's threads in that file."
     (should (equal (sort (diff-review-test--threads) (lambda (a b) (string< (car a) (car b))))
                    '(("no blob" 5 5 nil) ("on B" 3 3 nil) ("on d" 4 4 t))))))
 
+(ert-deftest diff-review-test-extra-format ()
+  "A format in `diff-review-extra-formats' is read, and kept as it is."
+  (diff-review-test--with-repo
+    (let ((file (expand-file-name "review.json" repo)))
+      (diff-review-test--write
+       file "{\"format\": \"other/1\", \"base\": \"main\", \"comments\": [], \"viewed\": {}}")
+      (with-current-buffer (find-file-noselect file)
+        (let ((err (should-error (diff-review-mode) :type 'user-error)))
+          (should (string-match-p "format is \"other/1\"" (cadr err))))
+        (let ((diff-review-extra-formats '("other/1")))
+          (diff-review-mode)
+          (should (derived-mode-p 'diff-review-mode))
+          (should (equal (gethash "format" diff-review--data) "other/1")))
+        (set-buffer-modified-p nil)
+        (kill-buffer)))))
+
 (ert-deftest diff-review-test-agent-comment-as-written ()
   "An agent's comment, with false and a key of its own, comes back as it went in."
   (diff-review-test--with-repo

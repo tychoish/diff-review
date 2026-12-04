@@ -190,6 +190,15 @@ Without a background of its own, it takes `diff-review-comment's.")
 (defconst diff-review-format "diff-review/1"
   "The value of the format key a review file starts with.")
 
+(defcustom diff-review-extra-formats nil
+  "Other values of the format key that a review file may start with.
+`diff-review-format' is always accepted.  List a value here to read a file
+written by another tool that names its format in its own way.  The file keeps
+its value when it is written back.  Only a format that starts with
+\"diff-review/\" opens in `diff-review-mode' by itself; for another, add a
+`magic-mode-alist' entry or call `diff-review-mode'."
+  :type '(repeat string))
+
 ;;;; State
 
 ;; In the review buffer.
@@ -473,7 +482,8 @@ As (PATH . HASH); a path git has not is left to the overview's list."
          (root (gethash "root" data))
          (file-root (and buffer-file-name
                          (diff-review--toplevel (file-name-directory buffer-file-name)))))
-    (unless (equal (gethash "format" data) diff-review-format)
+    (unless (member (gethash "format" data)
+                    (cons diff-review-format diff-review-extra-formats))
       (user-error "Not a review file: format is %S" (gethash "format" data)))
     ;; A root that is gone, a removed worktree's, gives way to the main one.
     (setq diff-review--root

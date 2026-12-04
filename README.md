@@ -184,7 +184,9 @@ you use those.
 
 The file is for agents as much as for Emacs, so it is plain. Keys Emacs does
 not know are kept as they are, so an agent can add a severity or a confidence
-to a comment.
+to a comment. A tool that names its format differently can be read too: list
+its value in `diff-review-extra-formats`. The file keeps that value when it is
+written back.
 
 ```json
 {"format": "diff-review/1",
