@@ -159,6 +159,54 @@ The repository has two commits and a dirty worktree touching two files."
                                    (diff-review--review-buffer))))
          sidebar)))
 
+;;;; The overview
+
+(ert-deftest diff-review-test-overview-faces-survive-font-lock ()
+  (diff-review-test--with-repo
+    (diff-review-test--open repo)
+    (diff-review--add-comment "src/b.txt" '(1 . 1) nil "Why?")
+    (dolist (buffer (list (current-buffer) diff-review--sidebar))
+      (with-current-buffer buffer
+        (font-lock-set-defaults)
+        (font-lock-fontify-region (point-min) (point-max))
+        (goto-char (point-min))
+        (when (derived-mode-p 'diff-review-mode)
+          (should (eq (get-text-property (point) 'face) 'diff-review-title))
+          (search-forward "+2")
+          (should (eq (get-text-property (1- (point)) 'face) 'diff-indicator-added)))
+        (search-forward "src/")
+        (should (eq (get-text-property (1- (point)) 'face) 'diff-review-directory))
+        (search-forward "M b.txt")
+        (should (eq (get-text-property (match-beginning 0) 'face) 'diff-review-file-changed))))
+    (search-forward "src/b.txt:1")
+    (should (eq (get-text-property (1- (point)) 'face) 'diff-review-comment-location))))
+
+(ert-deftest diff-review-test-overview-stats-column ()
+  "Only tree counts align, allowing for the marks before them."
+  (diff-review-test--with-repo
+    (let ((diff-review-stats-column 24))
+      (diff-review-test--open repo)
+      (diff-review--add-comment "src/b.txt" '(1 . 1) nil "Why?")
+      (should (equal (window-margins) '(nil)))
+      (goto-char (point-min))
+      (search-forward "src/")
+      (should-not (text-property-not-all (point-min) (point) 'display nil))
+      (should (equal (last (get-text-property (1+ (point)) 'display) 3) '(space :align-to 24)))
+      (search-forward "M b.txt")
+      (let ((mark (diff-review--comment-mark "src/b.txt")))
+        (should (equal (last (get-text-property (1+ (point)) 'display) 3)
+                       `(space :align-to ,(- 24 (string-width mark))))))
+      (search-forward "Comments")
+      (should-not (text-property-not-all (point) (point-max) 'display nil))
+      (with-current-buffer diff-review--sidebar
+        (goto-char (point-min))
+        (search-forward "src/")
+        (should (equal (get-text-property (point) 'display) '(space :align-to (- right 6)))))
+      (let ((diff-review-stats-column 0))
+        (diff-review--render)
+        (should (string-search "M a.txt +1" (buffer-string)))
+        (should-not (text-property-not-all (point-min) (point-max) 'display nil))))))
+
 ;;;; The sidebar is the review window's atomic partner
 
 (ert-deftest diff-review-test-sidebar-inside-the-cell ()
@@ -541,16 +589,24 @@ TEXT defaults to changes at lines 2 and 4."
          (= (line-number-at-pos) line))))
 
 (ert-deftest diff-review-test-prefix-once-with-repeat-mode ()
-  "With `repeat-mode' on, the prefix starts a run of file keys."
+  "File keys repeat after the prefix but never take over outside a file."
   (should (eq (get 'diff-review-next-hunk 'repeat-map) 'diff-review-file-command-map))
   (diff-review-test--with-repo
-    (diff-review-test--at-a repo)
-    (let ((was repeat-mode))
+    (let ((was repeat-mode)
+          (original (key-binding "n")))
+      (diff-review-test--at-a repo)
       (unwind-protect
-          (progn (repeat-mode 1)
-                 (execute-kbd-macro (kbd (concat diff-review-command-prefix " n n"))))
-        (repeat-mode (if was 1 -1))))
-    (should (diff-review-test--at "a.txt" 4))))
+          (progn
+            (repeat-mode 1)
+            (execute-kbd-macro (kbd (concat diff-review-command-prefix " n n")))
+            (should (diff-review-test--at "a.txt" 4))
+            (execute-kbd-macro (kbd (concat diff-review-command-prefix " p l")))
+            (should (eq (key-binding "n") #'diff-review-next-file))
+            (execute-kbd-macro "t")
+            (should (eq (key-binding "n") #'diff-review-next-file))
+            (execute-kbd-macro "q")
+            (should (eq (key-binding "n") original)))
+        (repeat-mode (if was 1 -1))))))
 
 (ert-deftest diff-review-test-hunks-answer-to-next-error ()
   "M-g n and M-g p walk hunks, across files; the review's end restores the function."

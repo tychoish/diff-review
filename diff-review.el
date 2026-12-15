@@ -126,6 +126,12 @@ The header line the buffer had comes back when the review ends."
   "Whether the review's file header ends with hints for its keys."
   :type 'boolean)
 
+(defcustom diff-review-stats-column 32
+  "Column for the added and removed counts in the overview's file tree.
+After a longer name, leave one space.  Set to zero for one space
+after every name.  The sidebar always aligns counts to its right edge."
+  :type 'natnum)
+
 (defcustom diff-review-sidebar t
   "Whether a review starts with its sidebar shown."
   :type 'boolean)
@@ -167,8 +173,12 @@ Without a background of its own, the background of `diff-added' is used.")
 (defface diff-review-removed '((t :extend t))
   "Face for removed lines, shown inline, over the syntax faces.
 Without a background of its own, the background of `diff-removed' is used.")
-(defface diff-review-title '((t :inherit bold :height 1.2))
+(defface diff-review-title '((t :inherit (bold magit-section-heading) :height 1.2))
   "Face for the overview's title, the head and the base.")
+(defface diff-review-directory '((t :inherit font-lock-type-face))
+  "Face for a directory with unviewed files.")
+(defface diff-review-comment-location '((t :inherit font-lock-constant-face))
+  "Face for the location of an open comment in the overview.")
 (defface diff-review-file-added '((t :inherit (bold success)))
   "Face for the status letter of an added file.")
 (defface diff-review-file-deleted '((t :inherit (bold error)))
@@ -739,11 +749,22 @@ then the thread is outdated, as a pull request page says."
                   'face 'diff-review-comment-author))))
 
 (defun diff-review--stats (files &optional mark)
-  "The added and removed counts of FILES, after MARK, against the right edge."
-  (let ((stats (concat mark (diff-review--counts (diff-review--sum files :added)
-                                                 (diff-review--sum files :removed)))))
-    (concat (propertize " " 'display `(space :align-to (- right ,(1+ (string-width stats)))))
-            stats)))
+  "Align the added and removed counts of FILES, preceded by MARK."
+  (let* ((counts (diff-review--counts (diff-review--sum files :added)
+                                     (diff-review--sum files :removed)))
+         (stats (concat mark counts))
+         (width (string-width stats))
+         (column (- diff-review-stats-column (string-width (or mark "")))))
+    (if (derived-mode-p 'diff-review-sidebar-mode)
+        (concat (propertize " " 'display `(space :align-to (- right ,(1+ width)))) stats)
+      ;; Keep one real space: the alignment space vanishes after a long name.
+      (concat " "
+              (when (> column 0)
+                (propertize " " 'display
+                            `(when (> (window-body-width (get-buffer-window object))
+                                      ,(+ column width))
+                               space :align-to ,column)))
+              stats))))
 
 (defvar-keymap diff-review-file-line-map
   :doc "Keymap on a file's line in a list: a click shows the file."
@@ -820,7 +841,7 @@ A directory holding only a directory is merged with it, as in a/b."
             (propertize (concat name "/")
                         'face (if (seq-every-p #'diff-review--viewed-p files)
                                   'shadow
-                                'font-lock-comment-face))
+                                'diff-review-directory))
             (diff-review--stats files)))
         (diff-review--insert-tree child (concat indent "  "))))))
 
@@ -843,7 +864,7 @@ A directory holding only a directory is merged with it, as in a/b."
                         ((null lines) path)
                         ((= (car lines) (cdr lines)) (format "%s:%d" path (car lines)))
                         (t (format "%s:%d-%d" path (car lines) (cdr lines))))
-                  'face (if resolved 'shadow 'default))
+                  'face (if resolved 'shadow 'diff-review-comment-location))
       "  "
       (propertize (or (gethash "author" comment) "?") 'face 'diff-review-comment-author)
       "  "
@@ -904,7 +925,8 @@ in a section of its own."
                                   (diff-review--glyph "←" "<-") diff-review--base-name)
                           'face 'diff-review-title)
               "\n\n"
-              (format "%d file%s changed, " n (if (= n 1) "" "s"))
+              (propertize (format "%d file%s changed" n (if (= n 1) "" "s")) 'face 'bold)
+              ", "
               (diff-review--summary) "\n"
               (propertize (format "%s\nmerge-base %s\n%s\n"
                                   (abbreviate-file-name diff-review--root)
@@ -1141,6 +1163,9 @@ and \\[diff-review-toggle-sidebar] shows or hides the sidebar.
   ;; `setq-local': in Emacs 31 a plain `setq' sets the global default, and
   ;; every file buffer's auto-revert then runs this, leaving it modified.
   (setq-local revert-buffer-function #'diff-review--revert)
+  ;; The renderer owns the faces and replaces the whole buffer on refresh.
+  (setq-local font-lock-unfontify-region-function #'ignore)
+  (setq-local truncate-lines nil word-wrap t)
   (setq diff-review--sidebar-enabled diff-review-sidebar
         diff-review--sidebar-width diff-review-sidebar-width
         diff-review--inline-removed diff-review-inline-removed)
@@ -1224,6 +1249,7 @@ as one atomic window.  The keys are those of `diff-review-mode';
 \\<diff-review-sidebar-mode-map>\\[diff-review-toggle-sidebar] hides the sidebar.
 
 \\{diff-review-sidebar-mode-map}"
+  (setq-local font-lock-unfontify-region-function #'ignore)
   ;; The header line carries the summary; a mode line under the tree adds nothing.
   (setq mode-line-format nil
         header-line-format '(:eval (diff-review-sidebar--header)))
@@ -2264,7 +2290,8 @@ RESET starts from the first hunk of the file."
 
 (defvar-keymap diff-review-file-command-map
   :doc "The commands of `diff-review-file-mode', under `diff-review-command-prefix'."
-  :repeat t
+  ;; These commands also run in, or return to, buffers with their own keys.
+  :repeat (:exit (diff-review-overview diff-review-quit diff-review-toggle-sidebar))
   "n" #'diff-review-next-hunk
   "p" #'diff-review-previous-hunk
   "v" #'diff-review-viewed-and-next
