@@ -51,18 +51,19 @@
 ;;    "verdict": {"state": "approved", "head": "<full hash>",
 ;;                "by": "claude", "at": "..."}}   optional: see below
 ;;
-;; Comments are threads on some lines of a file, as on a pull request
-;; page, kept in the same file so an agent reads and writes one thing.
-;; A thread's first message carries the location; replies carry none.
-;; Lines count in the file content "blob" names, so a thread follows its
-;; lines when the file changes, through `git diff' of the two blobs, or
-;; says it is outdated when they changed.  Both "path" and "lines" absent
-;; is a comment on the review as a whole.  Keys nothing here knows are
-;; kept as they are, in a comment too.
+;; Comments are threads on some lines of a file, on a file as a whole,
+;; or on the review as a whole, kept in the same file so an agent reads
+;; and writes one thing.  A thread's first message carries the location;
+;; replies carry none.  Lines count in the file content "blob" names, so
+;; a thread follows its lines when the file changes, through `git diff'
+;; of the two blobs, or says it is outdated when they changed.  A "path"
+;; with no "lines" is a comment on that file as a whole; both "path" and
+;; "lines" absent is a comment on the review as a whole.  Keys nothing
+;; here knows are kept as they are, in a comment too.
 ;;
 ;;   {"id": "k3f9a1",                 any string unique among the comments
-;;    "path": "src/a.ts",             relative to the root, any file under it
-;;    "lines": [12, 15],              first and last, inclusive
+;;    "path": "src/a.ts",             optional: relative to the root, any file under it
+;;    "lines": [12, 15],              optional: first and last, inclusive
 ;;    "blob": "<blob hash>",          optional: the file as it is now
 ;;    "author": "xiaoxing",
 ;;    "at": "2026-11-06T12:40:11+13:00",
@@ -603,12 +604,13 @@ appending beside Emacs loses nothing.  The review buffer must be current."
 
 (defun diff-review--add-comment (path lines blob body)
   "Add a thread of BODY on LINES of PATH as BLOB has it, and return it.
-Without PATH it is on the review as a whole.  The review buffer must be current."
+Without LINES it is on PATH as a whole; without PATH it is on the
+review as a whole.  The review buffer must be current."
   (let ((c (make-hash-table :test #'equal)))
     (puthash "id" (diff-review--comment-id) c)
     (when path
       (puthash "path" path c)
-      (puthash "lines" (vector (car lines) (cdr lines)) c)
+      (when lines (puthash "lines" (vector (car lines) (cdr lines)) c))
       (when blob (puthash "blob" blob c)))
     (diff-review--message (diff-review--author) body c)
     (puthash "replies" [] c)
@@ -879,8 +881,7 @@ A directory holding only a directory is merged with it, as in a/b."
 (defun diff-review--insert-comments ()
   "Insert the comment threads as a section, when there are any.
 Review-wide comments first, then by file in the tree's order, then by line.
-A review-wide one has nowhere else to draw, so its whole thread is here,
-in a section of its own."
+A comment with no lines has its whole thread here, in a section of its own."
   (when (> (length diff-review--comments) 0)
     (insert "\n")
     (magit-insert-section (diff-review-comments)
@@ -901,7 +902,7 @@ in a section of its own."
           (let ((comment (cdr entry)))
             (magit-insert-section (diff-review-comment (gethash "id" comment))
               (magit-insert-heading (diff-review--comment-line comment))
-              (unless (gethash "path" comment)
+              (unless (diff-review--comment-lines comment)
                 (insert (diff-review--thread-string comment nil nil nil t))))))))))
 
 (defun diff-review--goto-current ()
@@ -1141,6 +1142,9 @@ the mode its name picks, and back.  Unsaved JSON is saved first, or kept."
   "v" #'diff-review-toggle-viewed
   "g" #'diff-review-refresh
   "t" #'diff-review-toggle-sidebar
+  "r" #'diff-review-reply
+  "x" #'diff-review-toggle-resolved
+  "D" #'diff-review-delete-comment
   "A" #'diff-review-approve
   "C" #'diff-review-request-changes
   "C-c C-c" #'diff-review-toggle-raw
@@ -1155,6 +1159,8 @@ or folds a directory; a click on a file shows it too.
 \\[diff-review-next-unviewed] skips to the next unviewed one.
 \\[diff-review-toggle-viewed] toggles the viewed mark, \\[diff-review-refresh] rescans
 and \\[diff-review-toggle-sidebar] shows or hides the sidebar.
+\\[diff-review-reply] replies to the thread at point, \\[diff-review-toggle-resolved] resolves it
+and \\[diff-review-delete-comment] deletes it.
 \\[diff-review-approve] approves the head and \\[diff-review-request-changes] asks for changes to it.
 \\[diff-review-toggle-raw] shows the file as its JSON, and back.
 \\[diff-review-quit] ends the review, as does killing the buffer.
@@ -1892,10 +1898,12 @@ margin; the keys are hinted where they are bound, in a file."
           (list (concat
                  (diff-review--glyph "💬" "#") " " (funcall who comment) "  "
                  (if open
-                     (and first
-                          (propertize (if (= first last) (format "line %d" first)
-                                        (format "lines %d-%d" first last))
-                                      'face 'shadow))
+                     (cond (first
+                            (propertize (if (= first last) (format "line %d" first)
+                                          (format "lines %d-%d" first last))
+                                        'face 'shadow))
+                           ((and diff-review-file-mode (gethash "path" comment))
+                            (propertize (gethash "path" comment) 'face 'shadow)))
                    (concat (truncate-string-to-width (diff-review--first-line comment)
                                                      width nil nil (diff-review--glyph "…" "..."))
                            (and (> (length replies) 0)
@@ -1936,39 +1944,52 @@ margin; the keys are hinted where they are bound, in a file."
 (defun diff-review--redraw-thread (overlay open)
   "Draw thread OVERLAY: in full when OPEN, its lines tinted; else as one line.
 A file whose last line has no newline gets one drawn, so the thread
-still hangs under that line."
-  (pcase-let ((`(,first . ,last) (diff-review--thread-span overlay))
-              (ends-a-line (save-excursion (goto-char (overlay-end overlay)) (bolp))))
+still hangs under that line.  A file-only thread has no lines and sits
+above the first line."
+  (let ((comment (overlay-get overlay 'diff-review-comment)))
     (overlay-put overlay 'diff-review-open open)
-    (overlay-put overlay 'face
-                 (and open (diff-review--tint 'diff-review-comment-range 'diff-review-comment)))
-    (overlay-put overlay 'after-string
-                 (concat (if ends-a-line "" "\n")
-                         (diff-review--thread-string (overlay-get overlay 'diff-review-comment)
-                                                     first last
-                                                     (overlay-get overlay 'diff-review-stale)
-                                                     open)))))
+    (if (diff-review--comment-lines comment)
+        (pcase-let ((`(,first . ,last) (diff-review--thread-span overlay))
+                    (ends-a-line (save-excursion (goto-char (overlay-end overlay)) (bolp))))
+          (overlay-put overlay 'face
+                       (and open (diff-review--tint 'diff-review-comment-range 'diff-review-comment)))
+          (overlay-put overlay 'after-string
+                       (concat (if ends-a-line "" "\n")
+                               (diff-review--thread-string comment first last
+                                                           (overlay-get overlay 'diff-review-stale)
+                                                           open))))
+      (overlay-put overlay 'before-string
+                   (diff-review--thread-string comment nil nil nil open)))))
 
 (defun diff-review--decorate-comments ()
-  "Draw this file's threads, each under the last line of its range.
-The thread is the range overlay's after-string, which Emacs shows before
-a before-string at the same place, so the next hunk's inline removed
-lines stay below it.  The range gets a fringe bar, no tint: the code
-keeps the look it had until the thread opens."
+  "Draw this file's threads, each under its range, or above line 1.
+A line thread is the range overlay's after-string, which Emacs shows
+before a before-string at the same place, so the next hunk's inline
+removed lines stay below it.  A file-only thread has no lines, so it sits
+in a zero-width overlay at line 1 as a before-string.  The range gets a
+fringe bar, no tint: the code keeps the look it had until the thread
+opens."
   (let* ((path diff-review--file-path)
          (comments (diff-review--in-review (diff-review--file-comments path)))
-         (blob (and comments (diff-review--buffer-blob))))
+         (blob (and (seq-some #'diff-review--comment-lines comments)
+                    (diff-review--buffer-blob))))
     (dolist (comment comments)
-      (when (diff-review--comment-lines comment)
-        (pcase-let* ((`(,first ,last ,stale) (diff-review--thread-lines comment blob))
-                     (overlay (make-overlay (diff-review--line-pos first)
-                                            (diff-review--line-pos (1+ last)) nil t nil)))
+      (if (diff-review--comment-lines comment)
+          (pcase-let* ((`(,first ,last ,stale) (diff-review--thread-lines comment blob))
+                       (overlay (make-overlay (diff-review--line-pos first)
+                                              (diff-review--line-pos (1+ last)) nil t nil)))
+            (overlay-put overlay 'diff-review-comment comment)
+            (overlay-put overlay 'diff-review-stale stale)
+            (overlay-put overlay 'priority 1)      ; the open tint over the added one
+            (push overlay diff-review--overlays)
+            (diff-review--bars (diff-review--line-pos first) (1+ (- last first))
+                               (diff-review--fringe-mark 'diff-review-comment))
+            (diff-review--redraw-thread overlay nil))
+        (let* ((pos (diff-review--line-pos 1))
+               (overlay (make-overlay pos pos)))
           (overlay-put overlay 'diff-review-comment comment)
-          (overlay-put overlay 'diff-review-stale stale)
-          (overlay-put overlay 'priority 1)      ; the open tint over the added one
+          (overlay-put overlay 'priority -1)     ; above line 1's hunk before-string
           (push overlay diff-review--overlays)
-          (diff-review--bars (diff-review--line-pos first) (1+ (- last first))
-                             (diff-review--fringe-mark 'diff-review-comment))
           (diff-review--redraw-thread overlay nil))))
     (diff-review--track-threads)))
 
@@ -2028,17 +2049,21 @@ A region ending at the start of a line stops before it."
 
 (defun diff-review--thread-here ()
   "The comment at point, asked for when there are several; else an error."
-  (let ((comments (mapcar (lambda (o) (overlay-get o 'diff-review-comment))
-                          (diff-review--threads-at-point))))
-    (cond ((null comments) (user-error "No comment on this line"))
-          ((null (cdr comments)) (car comments))
-          (t (let* ((names (mapcar (lambda (c)   ; the id: two may read the same
-                                     (cons (format "%s: %s  [%s]" (gethash "author" c)
-                                                   (diff-review--first-line c) (gethash "id" c))
-                                           c))
-                                   comments))
-                    (pick (completing-read "Which thread: " (mapcar #'car names) nil t)))
-               (cdr (assoc pick names)))))))
+  (if (derived-mode-p 'diff-review-mode)
+      (or (when-let* ((id (magit-section-value-if 'diff-review-comment)))
+            (diff-review--comment id))
+          (user-error "No comment at point"))
+    (let ((comments (mapcar (lambda (o) (overlay-get o 'diff-review-comment))
+                            (diff-review--threads-at-point))))
+      (cond ((null comments) (user-error "No comment on this line"))
+            ((null (cdr comments)) (car comments))
+            (t (let* ((names (mapcar (lambda (c)   ; the id: two may read the same
+                                       (cons (format "%s: %s  [%s]" (gethash "author" c)
+                                                     (diff-review--first-line c) (gethash "id" c))
+                                             c))
+                                     comments))
+                      (pick (completing-read "Which thread: " (mapcar #'car names) nil t)))
+                 (cdr (assoc pick names))))))))
 
 (defun diff-review-comment ()
   "Comment on the region's lines, or the line at point."
@@ -2053,15 +2078,37 @@ A region ending at the start of a line stops before it."
     (deactivate-mark)
     (diff-review--in-review (diff-review--add-comment path lines blob body))))
 
+(defun diff-review-comment-file ()
+  "Comment on the current file as a whole."
+  (interactive)
+  (unless diff-review-file-mode (user-error "Not in a file under review"))
+  (let* ((path diff-review--file-path)
+         (body (diff-review--read-body (format "Comment on %s" path))))
+    (deactivate-mark)
+    (diff-review--in-review (diff-review--add-comment path nil nil body))))
+
+(defun diff-review--comment-pos (id)
+  "Position of comment ID's heading in the overview, or nil."
+  (save-excursion
+    (goto-char (point-min))
+    (while (and (not (eobp))
+                (not (equal (get-text-property (point) 'diff-review-comment) id)))
+      (goto-char (next-single-property-change (point) 'diff-review-comment nil (point-max))))
+    (and (equal (get-text-property (point) 'diff-review-comment) id) (point))))
+
 (defun diff-review--change-comment (comment fn)
   "Apply FN to the live table of COMMENT, then write.
 The table at point may be stale once someone else's write is taken."
-  (let ((id (gethash "id" comment)))
+  (let ((id (gethash "id" comment))
+        (in-overview (derived-mode-p 'diff-review-mode)))
     (diff-review--in-review
       (diff-review--modify-comments
        (lambda ()
          (funcall fn (or (diff-review--comment id)
-                         (user-error "The comment was deleted meanwhile"))))))))
+                         (user-error "The comment was deleted meanwhile")))))
+      (when in-overview
+        (when-let* ((pos (diff-review--comment-pos id)))
+          (goto-char pos))))))
 
 (defun diff-review-reply ()
   "Reply to the comment thread at point."
@@ -2298,6 +2345,7 @@ RESET starts from the first hunk of the file."
   "d" #'diff-review-toggle-inline-removed
   "z" #'diff-review-toggle-focus
   "c" #'diff-review-comment
+  "C" #'diff-review-comment-file
   "r" #'diff-review-reply
   "x" #'diff-review-toggle-resolved
   "D" #'diff-review-delete-comment
@@ -2340,8 +2388,9 @@ moves on, \\[diff-review-toggle-focus] folds the unchanged lines,
 \\[diff-review-toggle-sidebar] shows or hides the sidebar,
 \\[diff-review-overview] goes back to the overview and
 \\[diff-review-quit] ends the review.
-\\[diff-review-comment] comments on the region or the line, \\[diff-review-reply] replies to the
-thread at point, \\[diff-review-toggle-resolved] resolves it, \\[diff-review-delete-comment] deletes it,
+\\[diff-review-comment] comments on the region or the line, \\[diff-review-comment-file] on the file as a whole,
+\\[diff-review-reply] replies to the thread at point, \\[diff-review-toggle-resolved] resolves it,
+\\[diff-review-delete-comment] deletes it,
 \\[diff-review-next-comment] and \\[diff-review-previous-comment] walk the threads, across files,
 and \\[diff-review-toggle-threads] opens them all, or only the one at point again.
 \\<global-map>\\[next-error] and \\[previous-error] walk the hunks too.  With `repeat-mode'
@@ -2402,6 +2451,9 @@ Set it before Evil or this package loads; nil leaves Evil untouched."
         "u" #'diff-review-next-unviewed
         "v" #'diff-review-toggle-viewed
         "t" #'diff-review-toggle-sidebar
+        "r" #'diff-review-reply
+        "x" #'diff-review-toggle-resolved
+        "D" #'diff-review-delete-comment
         "A" #'diff-review-approve
         "C" #'diff-review-request-changes
         "q" (if (eq map diff-review-sidebar-mode-map)
