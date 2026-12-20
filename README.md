@@ -62,6 +62,9 @@ In the overview and the sidebar:
 | `v`       | toggle the viewed mark                   |
 | `g`       | rescan the diff                          |
 | `t`       | show or hide the sidebar                 |
+| `r`       | reply to the thread at point             |
+| `x`       | resolve the thread at point, or reopen   |
+| `D`       | delete the thread at point               |
 | `A`       | approve the head                         |
 | `C`       | request changes to the head              |
 | `C-c C-c` | the file as its JSON, and back           |
@@ -79,6 +82,7 @@ walk the hunks too, with no prefix.
 | `C-c _ z`           | fold the unchanged lines                            |
 | `C-c _ d`           | show or hide the removed lines                      |
 | `C-c _ c`           | comment on the region's lines, or the line at point |
+| `C-c _ C`           | comment on the file as a whole                      |
 | `C-c _ r`           | reply to the thread at point                        |
 | `C-c _ x`           | resolve the thread at point, or reopen it           |
 | `C-c _ D`           | delete the thread at point                          |
@@ -218,8 +222,9 @@ to a comment.
   and last inclusive, counted in the content `blob` names, so the thread
   follows its lines through `git diff` of the two blobs and reads outdated
   when a change landed inside them. `replies` is a flat list of `{author, at,
-  body}`. A comment with no `path` is on the review as a whole; a `path`
-  outside the diff joins the tree as an unchanged file.
+  body}`. A comment with `path` and no `lines` is on that file as a whole; one
+  with no `path` is on the review as a whole; a `path` outside the diff joins
+  the tree as an unchanged file.
 - `verdict` is the reviewer's last word on one commit: `changes` or
   `approved`, stale once the branch moves past `head`. It says whose turn it
   is: the reviewer's with no verdict or a stale one, the author's after
