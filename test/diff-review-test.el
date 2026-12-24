@@ -1824,6 +1824,74 @@ file, the overview, the sidebar's and the file's headers."
         (should (string-match-p "changes requested" (funcall header)))
         (should-not (string-match-p "stale" (funcall header)))))))
 
+(defun diff-review-test--capture ()
+  "Commit the worktree of `default-directory' on no branch; its full hash.
+Through a copy of the index: `git stash create' leaves untracked files
+out, and fails on an intent-to-add one."
+  (let* ((index (make-temp-file "diff-review-test-index"))
+         (process-environment (cons (concat "GIT_INDEX_FILE=" index) process-environment)))
+    (unwind-protect
+        (progn
+          (copy-file ".git/index" index t)
+          (diff-review-test--git "add" "-A")
+          (diff-review--git-at default-directory "-c" "user.name=t" "-c" "user.email=t@t"
+                               "commit-tree" (diff-review--git-at default-directory "write-tree")
+                               "-p" "HEAD" "-m" "snapshot"))
+      (delete-file index))))
+
+(ert-deftest diff-review-test-captured-worktree-does-not-drift ()
+  "A review of a captured worktree keeps its files, marks, threads and verdict.
+Through edits, a commit and a reopening; a ref, on no branch, keeps the
+commit reachable, so git does not collect it."
+  (diff-review-test--with-repo
+    (diff-review-test--write "new.txt" "n\n")
+    (diff-review-test--write "ita.txt" "i\n")
+    (diff-review-test--git "add" "-N" "ita.txt")
+    (diff-review-test--git "add" "src/b.txt")
+    (let* ((git (lambda (&rest args) (apply #'diff-review--git-at repo args)))
+           (state (lambda () (list (funcall git "status" "--porcelain")
+                                   (funcall git "ls-files" "--stage")
+                                   (funcall git "rev-parse" "HEAD"))))
+           (before (funcall state))
+           (base (funcall git "rev-parse" "HEAD"))
+           (tip (diff-review-test--capture))
+           (name ".git/review/snapshot.json")
+           (reachable (lambda (from) (member tip (split-string (funcall git "rev-list" from)))))
+           (check
+            (lambda ()
+              (should (equal (list diff-review--base diff-review--tip) (list base tip)))
+              (should (equal (sort (mapcar (lambda (f) (plist-get f :path)) diff-review--files)
+                                   #'string<)
+                             '("a.txt" "ita.txt" "new.txt" "src/b.txt")))
+              (should (diff-review--viewed-p
+                       (diff-review--file (diff-review--file-index "new.txt"))))
+              (should (eq (diff-review--turn) 'merge))
+              (let ((comment (aref diff-review--comments 0)))
+                (diff-review--open (diff-review--file-index "a.txt"))
+                (should buffer-read-only)
+                (should (equal (buffer-string) "a\nB\nc\nd\ne\n"))
+                (should (equal (diff-review--thread-lines comment (diff-review--buffer-blob))
+                               '(5 5 nil)))   ; and not outdated
+                (diff-review-overview)))))
+      (should (equal (funcall state) before))
+      (should-not (funcall reachable "--all"))
+      (diff-review-test--git "update-ref" (concat "refs/diff-review/snapshots/" tip) tip)
+      (should (funcall reachable "--all"))
+      (should-not (funcall reachable "--branches"))
+      (diff-review-test--open repo name base tip)
+      (diff-review--set-viewed (diff-review--file (diff-review--file-index "new.txt")) t)
+      (diff-review--add-comment "a.txt" '(5 . 5)
+                                (funcall git "rev-parse" (concat tip ":a.txt")) "Why?")
+      (diff-review--set-verdict "approved")
+      (funcall check)
+      (diff-review-test--commit-in repo "a.txt" "rewritten\n" "three")
+      (diff-review-test--commit-in repo "new.txt" "rewritten\n" "four")
+      (diff-review-refresh)
+      (funcall check)
+      (diff-review-quit)
+      (diff-review-test--open repo name)
+      (funcall check))))
+
 (ert-deftest diff-review-test-verdict-written-beside ()
   "An agent's verdict shows after the reread, and Emacs's own keeps its keys."
   (diff-review-test--with-repo
