@@ -40,7 +40,9 @@
 ;; goes, see `diff-review-find-file'; `diff-review-branch' puts the review
 ;; of a branch under the repository's common git directory, where every
 ;; worktree finds it, and names the branch as the head, so one review
-;; follows the branch through its commits.
+;; follows the branch through its commits.  `diff-review-snapshot' reviews
+;; the uncommitted changes as it captured them: the head is then a ref to a
+;; commit on no branch, which moves when they are captured again.
 ;;
 ;;   {"format": "diff-review/1",
 ;;    "root": "/path/to/worktree/",   optional: the file's repository
@@ -408,8 +410,10 @@ the branch may have moved on since."
 (defun diff-review--scan ()
   "Fill the file vector from git: a handful of calls for any number of files.
 It is empty when the commit under review is gone, never the worktree's."
-  (setq diff-review--head-name (or diff-review--head
-                                   (diff-review--git "rev-parse" "--abbrev-ref" "HEAD")))
+  (setq diff-review--head-name
+        (cond ((null diff-review--head) (diff-review--git "rev-parse" "--abbrev-ref" "HEAD"))
+              ((diff-review--snapshot-label diff-review--head))
+              (t diff-review--head)))
   (diff-review--follow-tip)
   (if (diff-review--gone-p)
       (setq diff-review--base nil diff-review--files [] diff-review--index nil)
@@ -1207,7 +1211,9 @@ and \\[diff-review-toggle-sidebar] shows or hides the sidebar.
   (add-hook 'find-file-hook #'diff-review--protect)
   (display-line-numbers-mode -1)
   (auto-revert-mode 1)
-  (diff-review--load))
+  (diff-review--load)
+  (when (diff-review--snapshot-label diff-review--head)   ; its file is named by a hash
+    (rename-buffer diff-review--head-name t)))
 
 ;;;###autoload
 (add-to-list 'magic-mode-alist
@@ -1257,11 +1263,15 @@ The last review to go takes `diff-review--follow' off the window hook."
 On `find-file-hook' while a review is open: the worktree goes with its
 review, so a file reached there through xref is as read-only as one the
 review opened."
-  (when (seq-some (lambda (buffer)
-                    (when-let* ((dir (buffer-local-value 'diff-review--worktree buffer)))
-                      (file-in-directory-p buffer-file-name dir)))
-                  (buffer-list))
+  (when (diff-review--throwaway-review buffer-file-name)
     (setq buffer-read-only t)))
+
+(defun diff-review--throwaway-review (file)
+  "The review whose throwaway worktree FILE is in, or nil."
+  (seq-find (lambda (buffer)
+              (when-let* ((dir (buffer-local-value 'diff-review--worktree buffer)))
+                (file-in-directory-p file dir)))
+            (buffer-list)))
 
 ;;;; The sidebar
 
@@ -1584,9 +1594,24 @@ file when another review holds the commit's throwaway."
                          (when-let* ((added (diff-review--throwaway)))
                            (seq-find clean-p (list (list :path added :head diff-review--tip))))))))
     (if clean
-        (diff-review--visit (expand-file-name path (plist-get clean :path))
-                            (equal (plist-get clean :path) diff-review--worktree))
+        (let* ((throwaway (equal (plist-get clean :path) diff-review--worktree))
+               (buffer (diff-review--visit (expand-file-name path (plist-get clean :path))
+                                           throwaway)))
+          (when (and throwaway (diff-review--snapshot-label diff-review--head))
+            (diff-review--name-snapshot-buffer buffer))
+          buffer)
       (diff-review--blob-for file))))
+
+(defun diff-review--name-snapshot-buffer (buffer)
+  "Name BUFFER, a file of the snapshot under review, by the snapshot too.
+Beside the live file's buffer it would get the throwaway's hash instead.
+The review buffer must be current."
+  (let ((label diff-review--head-name))
+    (with-current-buffer buffer
+      (let ((name (format "%s<%s>" (file-name-nondirectory buffer-file-name) label)))
+        (unless (string-prefix-p name (buffer-name))
+          ;; Not with rename-buffer's UNIQUE: uniquify would go on naming it.
+          (rename-buffer (generate-new-buffer-name name)))))))
 
 (defun diff-review--enter (buffer path)
   "Put BUFFER, showing PATH, under this review: its hunks parsed, decorated.
@@ -2242,6 +2267,9 @@ shares is shown once, in front."
          (if-let* ((old (plist-get file :old)))
              (propertize (format "  (was %s)" old) 'face 'shadow)
            "")
+         (if-let* ((snapshot (diff-review--snapshot-label diff-review--head)))
+             (propertize (concat "  " snapshot) 'face 'shadow)   ; not the live file it looks like
+           "")
          "   "
          (diff-review--counts (plist-get file :added) (plist-get file :removed))
          (propertize (format "   hunk %s/%d" (or hunk "–") hunks) 'face 'shadow)
@@ -2463,21 +2491,25 @@ revision HEAD when given, else the worktree.  Where FILE lives is the
 caller's choice."
   (interactive "FReview file: ")
   (unless (file-exists-p file)
-    (make-directory (file-name-directory (expand-file-name file)) t)
-    (let ((top (if root
-                   (file-name-as-directory (expand-file-name root))
-                 (diff-review--toplevel (file-name-directory (expand-file-name file))))))
-      (setq base (or base (and top (diff-review--default-base top)))))
-    (with-temp-file file
-      (insert (json-serialize
-               `((format . ,diff-review-format)
-                 ,@(and root `((root . ,(file-name-as-directory (expand-file-name root)))))
-                 ,@(and base `((base . ,base)))
-                 ,@(and head `((head . ,head)))
-                 (viewed . ,(make-hash-table)))))
-      (json-pretty-print-buffer)
-      (insert "\n")))
+    (diff-review--create-file file root base head))
   (find-file file))
+
+(defun diff-review--create-file (file root base head)
+  "Write a new review FILE, as `diff-review-find-file' has ROOT, BASE and HEAD."
+  (make-directory (file-name-directory (expand-file-name file)) t)
+  (let ((top (if root
+                 (file-name-as-directory (expand-file-name root))
+               (diff-review--toplevel (file-name-directory (expand-file-name file))))))
+    (setq base (or base (and top (diff-review--default-base top)))))
+  (with-temp-file file
+    (insert (json-serialize
+             `((format . ,diff-review-format)
+               ,@(and root `((root . ,(file-name-as-directory (expand-file-name root)))))
+               ,@(and base `((base . ,base)))
+               ,@(and head `((head . ,head)))
+               (viewed . ,(make-hash-table)))))
+    (json-pretty-print-buffer)
+    (insert "\n")))
 
 (defun diff-review--root-here ()
   "The root of the repository `default-directory' is in, or an error."
@@ -2560,6 +2592,288 @@ interactively a prefix argument, always pick."
                ('nil (user-error "No branch to review: no other worktree has one checked out"))
                (`(,only) (diff-review-branch only))
                (_ (call-interactively #'diff-review-branch)))))))
+
+;;;; Snapshots of the uncommitted changes
+
+;; A snapshot is a commit on no branch of what the worktree had when it was
+;; taken, on top of HEAD.  Its ref, which only a capture moves, is the head of
+;; an ordinary review, so capturing again carries the review on as a push does a
+;; pull request.  The ref keeps the commit from git's garbage collection; each
+;; capture is the next one's second parent, so it keeps the blobs the comments
+;; on earlier ones name too.
+
+(defconst diff-review--snapshot-refs "refs/diff-review/snapshots/"
+  "Where the refs of the snapshots are, each NAME/BASE under it.
+NAME is `diff-review--snapshot-name's, BASE the full hash HEAD had.")
+
+(defun diff-review--snapshot-label (head)
+  "The short name of the snapshot whose ref HEAD is, or nil for any other head."
+  (when-let* ((name (diff-review--snapshot-ref-name head)))
+    (format "%s snapshot" (if (or (equal name "HEAD") (string-prefix-p "HEAD/" name))
+                              "detached"
+                            name))))
+
+(defun diff-review--snapshot-ref-name (ref)
+  "The NAME in REF, a snapshot's, or nil for anything else."
+  (and ref
+       (string-match (concat "\\`" (regexp-quote diff-review--snapshot-refs) "\\(.+\\)/[^/]+\\'") ref)
+       (match-string 1 ref)))
+
+(defun diff-review--snapshot-name (root)
+  "What the snapshots of the worktree at ROOT go by: its branch.
+At a detached HEAD it is HEAD, which no branch is called, and in a linked
+worktree git's own id for it after that: a folder's name can be a branch's,
+or not valid in a ref."
+  (let* ((default-directory root)
+         (branch (diff-review--git-maybe "symbolic-ref" "--quiet" "HEAD")))
+    (if branch
+        (string-remove-prefix "refs/heads/" branch)   ; --short adds heads/ beside a tag's name
+      (pcase-let ((`(,dir ,common)
+                   (split-string (diff-review--git-at root "rev-parse" "--git-dir" "--git-common-dir")
+                                 "\n")))
+        (if (equal dir common) "HEAD" (concat "HEAD/" (file-name-nondirectory dir)))))))
+
+(defun diff-review--snapshot-file (root ref)
+  "The review file of the snapshot REF in the repository at ROOT."
+  (expand-file-name (concat "review/snapshots/"
+                            (string-remove-prefix diff-review--snapshot-refs ref) ".json")
+                    (diff-review--common-dir root)))
+
+(defun diff-review--snapshots (root)
+  "The snapshots of the repository at ROOT, every worktree's, the newest first.
+Plists with :ref, :name, :base, :commit and :time, when it was captured."
+  (delq nil
+        (mapcar (lambda (line)
+                  (pcase-let* ((`(,ref ,commit ,day ,time) (split-string line " "))
+                               (name (diff-review--snapshot-ref-name ref)))
+                    (and name (list :ref ref :name name :base (file-name-nondirectory ref)
+                                    :commit commit :time (concat day " " time)))))
+                (split-string
+                 (diff-review--git-at
+                  root "for-each-ref" "--sort=-committerdate"
+                  "--format=%(refname) %(objectname) %(committerdate:format:%Y-%m-%d %H:%M)"
+                  diff-review--snapshot-refs)
+                 "\n" t))))
+
+(defun diff-review--snapshot-line (snapshot)
+  "SNAPSHOT's branch, time and base, which tell it from the others."
+  (format "%s  %s  %s" (plist-get snapshot :name) (plist-get snapshot :time)
+          (diff-review--short-hash (plist-get snapshot :base))))
+
+(defun diff-review--read-snapshot (root prompt)
+  "Pick a snapshot of the repository at ROOT with PROMPT: its plist."
+  (let* ((names (mapcar
+                 (lambda (snapshot)
+                   (let ((files (split-string
+                                 (diff-review--git-at root "diff" "--name-only" "-z"
+                                                      (plist-get snapshot :base)
+                                                      (plist-get snapshot :commit))
+                                 "\0" t)))
+                     (cons (format "%s  %d file%s: %s" (diff-review--snapshot-line snapshot)
+                                   (length files) (if (cdr files) "s" "")
+                                   (truncate-string-to-width (string-join files ", ") 60 nil nil t))
+                           snapshot)))
+                 (or (diff-review--snapshots root)
+                     (user-error "No snapshots in this repository"))))
+         (pick (completing-read prompt (mapcar #'car names) nil t)))
+    (or (cdr (assoc pick names)) (user-error "No snapshot picked"))))
+
+(defun diff-review--snapshot-root ()
+  "The root of the worktree to take a snapshot of, or an error.
+In a snapshot's review it is the review's: the overview's folder is in no
+worktree, and a file's is the throwaway, which nobody edits."
+  (let ((review (or (diff-review--review-buffer)
+                    (diff-review--throwaway-review default-directory))))
+    (if (not (and review
+                  (diff-review--snapshot-label (buffer-local-value 'diff-review--head review))))
+        (diff-review--root-here)
+      (with-current-buffer review
+        (if (file-directory-p diff-review--root)
+            diff-review--root           ; else removed since the review was read
+          (or (diff-review--main-worktree (file-name-directory buffer-file-name))
+              (user-error "The worktree of this review is gone")))))))
+
+(defun diff-review--uncaptured (root)
+  "The repositories in the worktree at ROOT whose contents a capture leaves out.
+Those are submodules with changes of their own and nested repositories.
+An unresolved conflict is an error: `git add' would take its markers in."
+  (let ((status (let ((default-directory root))
+                  (or (diff-review--git-maybe
+                       "--no-optional-locks" "status" "--porcelain=v2" "-z" "--no-renames"
+                       "--untracked-files=all" "--ignore-submodules=none")
+                      (error "Git status failed in %s" root)))))
+    (delq nil
+          (mapcar (lambda (entry)
+                    (cond ((string-prefix-p "u " entry)
+                           (user-error "Unresolved conflicts: resolve them, then take a snapshot"))
+                          ;; Untracked files are listed one by one: a folder is a repository.
+                          ((string-match "\\`\\? \\(\\(?:.\\|\n\\)+\\)/\\'" entry)
+                           (match-string 1 entry))
+                          ((string-match (concat "\\`1 [^ ]+ S.\\(?:M.\\|.U\\)\\(?: [^ ]+\\)\\{5\\} "
+                                                 "\\(\\(?:.\\|\n\\)+\\)")
+                                         entry)
+                           (match-string 1 entry))))
+                  (split-string status "\0" t)))))
+
+(defun diff-review--save-worktree (root)
+  "Offer to save the modified buffers of the worktree at ROOT.
+Returns the names of the files left unsaved.  Files a capture would not
+take, ignored ones and another repository's, are not asked about."
+  (let* ((visits-p
+          (lambda (buffer)
+            (when-let* ((file (buffer-file-name buffer))
+                        ((buffer-modified-p buffer))
+                        ((equal (file-remote-p file) (file-remote-p root)))
+                        ((file-in-directory-p file root))
+                        ;; A new file's folder may not be there yet.
+                        (dir (locate-dominating-file file #'file-directory-p))
+                        (top (diff-review--toplevel dir)))
+              (and (file-equal-p top root)
+                   (let ((default-directory dir))
+                     (not (diff-review--git-maybe "check-ignore" "--quiet" "--"
+                                                  (file-relative-name file dir))))))))
+         (buffers (seq-filter visits-p (buffer-list))))
+    (when buffers
+      (save-some-buffers nil (lambda () (memq (current-buffer) buffers))))
+    (mapcar (lambda (buffer)
+              (let ((file (buffer-file-name buffer)))
+                (concat (file-relative-name (file-truename (file-name-directory file))
+                                            (file-truename root))
+                        (file-name-nondirectory file))))
+            (seq-filter #'buffer-modified-p (seq-filter #'buffer-live-p buffers)))))
+
+(defun diff-review--capture (root base last)
+  "Commit what the worktree at ROOT has, on top of BASE and on no branch.
+Returns the commit, or LAST, the capture before or nil, when nothing
+changed since.  Through a copy of the index: `git stash create' leaves
+untracked files out, and fails on an intent-to-add one."
+  (let* ((default-directory root)
+         (tree (lambda (commit) (diff-review--git-at root "rev-parse" (concat commit "^{tree}"))))
+         (index (diff-review--git-path (diff-review--git-at root "rev-parse" "--git-path" "index")
+                                       root))
+         (copy (make-nearby-temp-file "diff-review-index")))
+    (unwind-protect
+        (let ((process-environment (cons (concat "GIT_INDEX_FILE=" (file-local-name copy))
+                                         process-environment))
+              captured)
+          ;; With its time: by it git knows which files to read again rather than
+          ;; trust an unchanged size and time.
+          (copy-file index copy t t)
+          ;; Not Emacs's own locks and auto-saves, there while a buffer is unsaved.
+          (diff-review--git-at root "add" "--all" "--" "."
+                               ":(exclude,glob)**/.#*" ":(exclude,glob)**/#*#")
+          (setq captured (diff-review--git-at root "write-tree"))
+          (cond ((equal captured (funcall tree base)) (user-error "No changes to take a snapshot of"))
+                ((and last (equal captured (funcall tree last))) last)
+                (t (apply #'diff-review--git-at root
+                          "-c" "user.name=diff-review" "-c" "user.email=diff-review@localhost"
+                          "commit-tree" captured "-m" "diff-review snapshot" "-p" base
+                          (and last (list "-p" last))))))
+      (delete-file copy))))
+
+(defun diff-review--pin-snapshot (root ref commit last base)
+  "Move REF from LAST, nil for a new one, to COMMIT, and see to its review file.
+A new file is of the repository at ROOT, on BASE; when it cannot be
+written, REF goes back."
+  ;; The value it has, empty for none, so of two captures at once one fails.
+  (diff-review--git-at root "update-ref" ref commit (or last ""))
+  (let ((file (diff-review--snapshot-file root ref)) done)
+    (unless (file-exists-p file)
+      (unwind-protect
+          (progn (diff-review--create-file file root base ref)
+                 (setq done t))
+        (unless done
+          (ignore-errors (delete-file file))
+          (apply #'diff-review--git-at root "update-ref"
+                 (if last (list ref last commit) (list "-d" ref commit))))))))
+
+(defun diff-review--snapshot-worktree (root ref)
+  "The root for a new review of the snapshot REF of the repository at ROOT.
+The worktree it was captured in, else the main one."
+  (let ((name (diff-review--snapshot-ref-name ref)))
+    (or (plist-get (seq-find (lambda (worktree)
+                               (equal (ignore-errors   ; one whose folder is gone
+                                        (diff-review--snapshot-name (plist-get worktree :path)))
+                                      name))
+                             (diff-review--worktrees root))
+                   :path)
+        (diff-review--main-worktree root))))
+
+(defun diff-review--visit-snapshot (root ref)
+  "Show the review of the snapshot REF of the repository at ROOT, up to date.
+One without its file starts over, with a new one."
+  (select-window (diff-review--main-window))   ; not in a sidebar's
+  (let* ((file (diff-review--snapshot-file root ref))
+         (open (find-buffer-visiting file)))
+    (unless (file-exists-p file)
+      (diff-review--create-file file (diff-review--snapshot-worktree root ref)
+                                (file-name-nondirectory ref) ref))
+    (cond ((null open) (find-file file))
+          ((eq open (diff-review--review-buffer)) (diff-review-overview))
+          (t (pop-to-buffer-same-window open)))
+    (when (and open (derived-mode-p 'diff-review-mode))
+      (diff-review-refresh))))
+
+;;;###autoload
+(defun diff-review-snapshot (&optional pick)
+  "Capture this worktree's uncommitted changes and review them.
+The review is of what was captured, untracked files too and ignored ones
+not, whatever happens to the files afterwards.  Capturing again on the
+same commit carries the review on: threads follow their lines or read
+outdated, and marks clear on the files that changed.  On another commit
+it starts a new review.  Nothing in the worktree, the index or the
+branches changes; `diff-review-snapshot-delete' deletes a snapshot.
+With PICK, interactively a prefix argument, reopen an earlier one."
+  (interactive "P")
+  (let ((root (diff-review--snapshot-root)))
+    (if pick
+        (diff-review--visit-snapshot
+         root (plist-get (diff-review--read-snapshot root "Reopen snapshot: ") :ref))
+      (unless (diff-review--commit-of root "HEAD")
+        (user-error "No commit yet to take a snapshot against"))
+      (let* ((uncaptured (diff-review--uncaptured root))
+             (unsaved (diff-review--save-worktree root))
+             (base (diff-review--commit-of root "HEAD"))   ; read after the wait for an answer
+             (name (diff-review--snapshot-name root))
+             (ref (concat diff-review--snapshot-refs name "/" base))
+             (last (diff-review--commit-of root ref))
+             (older (and (not last)
+                         (seq-find (lambda (snapshot) (equal (plist-get snapshot :name) name))
+                                   (diff-review--snapshots root))))
+             (commit (diff-review--capture root base last)))
+        (unless (equal commit last)
+          (diff-review--pin-snapshot root ref commit last base))
+        (diff-review--visit-snapshot root ref)
+        (message "%s"
+                 (string-join
+                  (delq nil
+                        (list (if (equal commit last) "Nothing changed since the last capture"
+                                (concat "Captured the " (diff-review--snapshot-label ref)))
+                              (and unsaved (concat "without the unsaved edits in "
+                                                   (string-join unsaved ", ")))
+                              (and uncaptured (concat "without the contents of the repositories "
+                                                      (string-join uncaptured ", ")))
+                              (and older (concat "an older snapshot is kept: "
+                                                 (diff-review--snapshot-line older)))))
+                  "; "))))))
+
+;;;###autoload
+(defun diff-review-snapshot-delete ()
+  "Pick a snapshot and delete it with its review, comments included.
+Git keeps the commit until it prunes what nothing refers to."
+  (interactive)
+  (let* ((root (diff-review--snapshot-root))
+         (snapshot (diff-review--read-snapshot root "Delete snapshot: "))
+         (ref (plist-get snapshot :ref))
+         (file (diff-review--snapshot-file root ref)))
+    (when (y-or-n-p (format "Delete snapshot %s and its review? "
+                            (diff-review--snapshot-line snapshot)))
+      (when-let* ((open (find-buffer-visiting file)))
+        (unless (kill-buffer open)      ; its JSON, unsaved, is wanted after all
+          (user-error "Snapshot kept: its review is still open")))
+      (when (file-exists-p file) (delete-file file))
+      (diff-review--git-at root "update-ref" "-d" ref (plist-get snapshot :commit))
+      (message "Deleted snapshot %s" (diff-review--snapshot-line snapshot)))))
 
 (provide 'diff-review)
 ;;; diff-review.el ends here
