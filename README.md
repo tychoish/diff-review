@@ -37,6 +37,33 @@ it opens the branch of the one other worktree, or asks as
 `diff-review-branch` does when there are several. `C-u M-x diff-review`
 always asks.
 
+`M-x diff-review-snapshot` captures the worktree's uncommitted changes and
+reviews what it captured, so the diff, the comments and the verdict stay put
+while the files go on changing: comment, let the agent fix, capture again,
+commit when it is right. Staged, unstaged and untracked files are in it,
+ignored ones are not, nor any named `.#*` or `#*#`, the names of Emacs's lock
+and auto-save files; the index, the stash and the branches are left alone.
+Capturing again on the same commit continues the review, as a push does a pull
+request: threads follow their lines or read outdated, and viewed marks clear
+for the files that changed. When `HEAD` has moved, by a commit, a pull or a
+rebase, it starts a new review and says which older one it leaves.
+
+`C-u M-x diff-review-snapshot` reopens an earlier snapshot, any worktree's, and
+`M-x diff-review-snapshot-delete` deletes one with its review; until then it
+stays. What to know about them:
+
+- A capture reads the files from disk one by one. It offers to save your
+  buffers first and names those you leave unsaved, but another program writing
+  meanwhile can end up half in it.
+- A submodule or a nested repository is one entry, the commit it is at. The
+  closing message names those whose contents were left out.
+- The snapshot is a commit on no branch, kept by a ref under
+  `refs/diff-review/snapshots/`. The review file alone does not carry it to
+  another clone.
+- A secret in a file git does not ignore is stored with the rest. Deleting the
+  snapshot only unpins it: it is gone once git prunes it, at once with
+  `git gc --prune=now`.
+
 `M-x diff-review-find-file` visits a review file anywhere, creating it when it
 does not exist. Such a review is of the worktree's uncommitted changes against
 the base. From Lisp, `(diff-review-find-file FILE ROOT BASE HEAD)` reviews
@@ -210,8 +237,8 @@ to a comment.
              "by": "claude", "at": "2026-11-07T10:02:00+13:00"}}
 ```
 
-- `head` is a branch the review follows, or a commit for a fixed range;
-  without it the review is of the worktree.
+- `head` is a branch the review follows, a snapshot's ref, or a commit for a
+  fixed range; without it the review is of the worktree.
 - `viewed` maps a path to the blob hash it was viewed at, so the mark clears
   when the file changes.
 - A comment is a thread: the first message carries `path` and `lines`, first
@@ -237,6 +264,18 @@ jq --arg blob "$(git rev-parse feature:src/a.ts)" --arg at "$(date -Iseconds)" \
                   author: "claude", at: $at, body: "Retries forever.", replies: []}]' \
   "$f" > "$f.new" && mv "$f.new" "$f"
 ```
+
+The review of a snapshot of the worktree you are in, on `<branch>`, is
+
+```sh
+f=$(git rev-parse --git-common-dir)/review/snapshots/<branch>/$(git rev-parse HEAD).json
+```
+
+until `HEAD` moves. At a detached `HEAD`, `<branch>` is `HEAD`, and in a linked
+worktree `HEAD/<id>`, the id being the last part of `git rev-parse --git-dir`.
+Its `head` is the ref to read the blobs and the verdict's commit from, not
+`HEAD`: `git rev-parse "$(jq -r .head "$f"):src/a.ts"`. The files to fix are the
+worktree's; the reviewer captures them again.
 
 To reply, push to the thread's `replies`; to mark it fixed, set `resolved`.
 To give a verdict, and to read the turn:

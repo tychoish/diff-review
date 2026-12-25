@@ -10,11 +10,18 @@
 ;;; Code:
 
 (require 'ert)
+(require 'ert-x)
 (require 'diff-review)
 (require 'hl-line)
 (require 'tramp)
 
+(defconst diff-review-test--temp (file-truename temporary-file-directory)
+  "Where the tests' repositories are.")
+
 (defun diff-review-test--git (&rest args)
+  "Run git with ARGS in `default-directory', which has to be a test's."
+  (unless (file-in-directory-p default-directory diff-review-test--temp)
+    (error "Not a test's repository: %s" default-directory))
   (with-temp-buffer
     (unless (zerop (apply #'call-process "git" nil t nil
                           "-c" "user.name=t" "-c" "user.email=t@t" args))
@@ -60,7 +67,8 @@ The repository has two commits and a dirty worktree touching two files."
 
 (defun diff-review-test--worktree (repo name &rest args)
   "Add a worktree of REPO beside it, NAME in its folder's name, with ARGS; its path."
-  (let ((dir (file-name-as-directory (concat (directory-file-name repo) "-" name))))
+  (let ((dir (file-name-as-directory (concat (directory-file-name repo) "-" name)))
+        (default-directory repo))
     (apply #'diff-review-test--git "worktree" "add" "-q" dir args)
     dir))
 
@@ -141,6 +149,54 @@ The repository has two commits and a dirty worktree touching two files."
   (diff-review-test--with-remote-paths
     (cl-letf (((symbol-function 'process-file) (lambda (&rest _) 128)))
       (should-not (diff-review--toplevel (concat prefix "/outside/"))))))
+
+;; A real TRAMP connection, to a shell on this machine, as TRAMP's own tests make one.
+
+(defmacro diff-review-test--over-tramp (&rest body)
+  "Run BODY with `default-directory', a folder here, reached through TRAMP."
+  (declare (indent 0))
+  `(let ((tramp-methods
+          (cons '("mock" (tramp-login-program "sh") (tramp-login-args (("-i")))
+                  (tramp-remote-shell "/bin/sh") (tramp-remote-shell-args ("-c"))
+                  (tramp-connection-timeout 10))
+                tramp-methods))
+         (tramp-persistency-file-name nil)
+         (tramp-verbose 1)
+         (default-directory (format "/mock:%s:%s" (system-name) (file-truename default-directory))))
+     (unwind-protect (progn ,@body)
+       (dolist (buffer (buffer-list))
+         (when (and (buffer-live-p buffer)
+                    (or (provided-mode-derived-p (buffer-local-value 'major-mode buffer)
+                                                 'diff-review-mode)
+                        (and (buffer-file-name buffer) (file-remote-p (buffer-file-name buffer)))))
+           (kill-buffer buffer)))
+       (tramp-cleanup-all-connections))))
+
+(ert-deftest diff-review-test-remote-branch-review ()
+  "Over TRAMP a file opens from the throwaway worktree, takes a thread, and goes."
+  (diff-review-test--with-repo
+    (diff-review-test--git "checkout" "-q" "-f" "-b" "feature")
+    (diff-review-test--commit-in repo "a.txt" "a\nB\nc\nd\nE\n" "feature one")
+    (diff-review-test--git "checkout" "-q" "main")
+    (diff-review-test--over-tramp
+      (diff-review-branch "feature")
+      (let ((review (current-buffer)))
+        (diff-review--open 0)
+        (should (file-remote-p buffer-file-name))
+        (should buffer-read-only)
+        (should (equal (buffer-string) "a\nB\nc\nd\nE\n"))
+        (diff-review--in-review
+          (diff-review--add-comment "a.txt" '(5 . 5) (plist-get (diff-review--file 0) :hash) "Why?"))
+        (should (diff-review-test--thread-overlay))
+        ;; Its lock names a process of this host, so that is where to look for it.
+        (with-current-buffer review
+          (cl-letf (((symbol-function 'process-attributes)
+                     (lambda (pid)
+                       (and (not (file-remote-p default-directory)) (= pid (emacs-pid))))))
+            (should (diff-review--held-p
+                     (car (last (diff-review--worktrees diff-review--root)))))))
+        (diff-review-quit)))
+    (should (= (length (diff-review--worktrees repo)) 1))))
 
 (defun diff-review-test--open (repo &optional name base head)
   "Visit review NAME in REPO in the selected window, and settle the sidebar."
@@ -1415,6 +1471,47 @@ files the worktree's own; a commit on the branch is noticed, and a rescan follow
           (should (diff-review--viewed-p (diff-review--file 0)))
           (should-not (diff-review--viewed-p (diff-review--file 1))))))))
 
+(ert-deftest diff-review-test-branch-with-repositories ()
+  "A nested repository a branch adds, and a submodule it removes, open no buffer."
+  (diff-review-test--with-repo
+    (dolist (name '("gone" "nested"))
+      (let ((dir (expand-file-name (concat name "/") repo)))
+        (make-directory dir)
+        (let ((default-directory dir)) (diff-review-test--git "init" "-q"))
+        (diff-review-test--commit-in dir "s.txt" name "one")))
+    (diff-review-test--git "add" "gone")
+    (diff-review-test--git "commit" "-q" "-m" "three")
+    (diff-review-test--git "checkout" "-q" "-b" "feature")
+    (diff-review-test--git "rm" "-q" "--cached" "gone")
+    (diff-review-test--git "add" "nested" "a.txt")
+    (diff-review-test--git "commit" "-q" "-m" "feature")
+    (diff-review-test--git "checkout" "-q" "-f" "main")
+    (delete-other-windows)
+    (diff-review-branch "feature")
+    (let ((review (current-buffer)))
+      (should (equal (mapcar (lambda (f) (plist-get f :status)) diff-review--files)
+                     '("M" "D" "A")))
+      (dolist (i '(1 2))
+        (should (string-match-p "is a repository"
+                                (cadr (should-error (diff-review--open i) :type 'user-error))))
+        (should (eq (window-buffer) review)))
+      (diff-review--open 0)
+      (should (equal (buffer-local-value 'diff-review--file-path (window-buffer)) "a.txt"))
+      (set-buffer (window-buffer))
+      (diff-review-next-hunk)           ; the last: there is no file after it to show
+      (should (equal (buffer-local-value 'diff-review--file-path (window-buffer)) "a.txt")))))
+
+(ert-deftest diff-review-test-branch-gone ()
+  "A review of a deleted branch says so instead of failing."
+  (diff-review-test--with-repo
+    (diff-review-test--open repo ".git/review/x.json" "main" "no-such-branch")
+    (should (string-match-p "commit under review is gone: git has no no-such-branch"
+                            (buffer-string)))
+    (should-not (string-match-p "No changes\\|\"format\"" (buffer-string)))
+    (should (equal diff-review--files []))
+    (should-error (diff-review-next-file) :type 'user-error)
+    (should-error (diff-review-approve) :type 'user-error)))
+
 (ert-deftest diff-review-test-branch-file-and-candidates ()
   "A slash in the branch makes folders; the picker offers the other worktrees' branches."
   (diff-review-test--with-repo
@@ -1825,20 +1922,9 @@ file, the overview, the sidebar's and the file's headers."
         (should-not (string-match-p "stale" (funcall header)))))))
 
 (defun diff-review-test--capture (&optional previous)
-  "Commit the worktree of `default-directory' on no branch; its full hash.
-Through a copy of the index: `git stash create' leaves untracked files
-out, and fails on an intent-to-add one.  PREVIOUS, the capture before, is
-its second parent: one ref then keeps the blobs of the comments on both."
-  (let* ((index (make-temp-file "diff-review-test-index"))
-         (process-environment (cons (concat "GIT_INDEX_FILE=" index) process-environment)))
-    (unwind-protect
-        (progn
-          (copy-file ".git/index" index t)
-          (diff-review-test--git "add" "-A")
-          (apply #'diff-review--git-at default-directory "-c" "user.name=t" "-c" "user.email=t@t"
-                 "commit-tree" (diff-review--git-at default-directory "write-tree")
-                 "-p" "HEAD" "-m" "snapshot" (and previous (list "-p" previous))))
-      (delete-file index))))
+  "Commit the worktree of `default-directory' on no branch, after PREVIOUS; its hash."
+  (diff-review--capture default-directory
+                        (diff-review--git-at default-directory "rev-parse" "HEAD") previous))
 
 (ert-deftest diff-review-test-captured-worktree-does-not-drift ()
   "A review of a captured worktree keeps its files, marks, threads and verdict.
@@ -1971,6 +2057,728 @@ the changed files alone, and the verdict is stale."
     (diff-review-test--open repo)
     (should-error (diff-review-approve) :type 'user-error)
     (should-not (diff-review-test--verdict (current-buffer)))))
+
+;;;; Snapshots
+
+(defun diff-review-test--in (dir fn)
+  "Call FN with DIR as the folder it runs in, then go to the buffer the window shows.
+Returns the last message."
+  (let (said)
+    (with-temp-buffer                   ; `default-directory' is each buffer's own
+      (setq default-directory dir)
+      (ert-with-message-capture messages
+        (funcall fn)
+        (setq said (car (last (split-string (string-trim messages) "\n"))))))
+    (set-buffer (window-buffer))
+    said))
+
+(defun diff-review-test--snapshot (dir)
+  "Take a snapshot from DIR and show its review; the closing message."
+  (diff-review-test--in dir #'diff-review-snapshot))
+
+(defun diff-review-test--pick (dir command regexp)
+  "Call COMMAND in DIR, picking the snapshot matching REGEXP: the ones offered."
+  (let (offered)
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (_prompt names &rest _)
+                 (setq offered names)
+                 (seq-find (lambda (name) (string-match-p regexp name)) names))))
+      (diff-review-test--in dir command))
+    offered))
+
+(defun diff-review-test--reopen (dir regexp)
+  "Reopen from DIR the snapshot matching REGEXP: the ones offered."
+  (diff-review-test--pick dir (lambda () (diff-review-snapshot t)) regexp))
+
+(defun diff-review-test--delete-snapshot (dir regexp answer)
+  "Delete from DIR the snapshot matching REGEXP if ANSWER: the ones offered."
+  (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) answer)))
+    (diff-review-test--pick dir #'diff-review-snapshot-delete regexp)))
+
+(defmacro diff-review-test--typing (keys &rest body)
+  "Run BODY with KEYS, a list, the answers to its questions."
+  (declare (indent 1))
+  `(let ((unread-command-events ,keys)
+         (use-dialog-box nil)           ; what batch Emacs would ask with
+         (y-or-n-p-use-read-key t))
+     (prog1 (progn ,@body)
+       (should-not unread-command-events))))
+
+(defun diff-review-test--state (dir)
+  "What a snapshot of DIR must leave alone."
+  (mapcar (lambda (args) (apply #'diff-review--git-at dir args))
+          '(("rev-parse" "HEAD") ("for-each-ref" "refs/heads") ("ls-files" "--stage" "--debug")
+            ("--no-optional-locks" "status" "--porcelain" "--ignored") ("stash" "list"))))
+
+(defun diff-review-test--snapshot-refs (repo)
+  "The snapshots' refs of REPO, without their prefix."
+  (mapcar (lambda (ref) (string-remove-prefix "refs/diff-review/snapshots/" ref))
+          (split-string (diff-review--git-at repo "for-each-ref" "--format=%(refname)"
+                                             "refs/diff-review/")
+                        "\n" t)))
+
+(defun diff-review-test--snapshot-files (repo)
+  "The snapshots' review files of REPO, relative to their folder."
+  (let ((dir (expand-file-name ".git/review/snapshots/" repo)))
+    (and (file-directory-p dir)
+         (mapcar (lambda (file) (file-relative-name file dir))
+                 (directory-files-recursively dir "")))))
+
+(defun diff-review-test--head (dir) (diff-review--git-at dir "rev-parse" "HEAD"))
+
+(defun diff-review-test--statuses ()
+  "The files of this review as (PATH . STATUS)."
+  (mapcar (lambda (f) (cons (plist-get f :path) (plist-get f :status))) diff-review--files))
+
+(defun diff-review-test--open-path (path)
+  "Show PATH of this review and make its buffer current."
+  (diff-review--in-review (diff-review--open (diff-review--file-index path)))
+  (set-buffer (window-buffer)))
+
+(ert-deftest diff-review-test-snapshot-takes-every-change ()
+  "All that git would commit is in it, ignored files are not, and the rest stays.
+From a subdirectory, and from a linked worktree."
+  (diff-review-test--with-repo
+    (dolist (name '("gone" "moved" "same" "staged" "sub/kept"))
+      (diff-review-test--write (concat name ".txt") (concat name "\nand\nmore\n")))
+    (diff-review-test--write ".gitignore" "*.log\n")
+    (diff-review-test--git "add" ".")
+    (diff-review-test--git "commit" "-q" "-m" "three")
+    (let ((wt (diff-review-test--worktree repo "wt" "-b" "feature")))
+      (dolist (dir (list repo wt))
+        (let ((default-directory dir))
+          (diff-review-test--write "a.txt" "unstaged\n")
+          (diff-review-test--write "staged.txt" "staged now\n")
+          (diff-review-test--git "add" "staged.txt")
+          (diff-review-test--write "staged.txt" "and changed again\n")
+          (delete-file "gone.txt")
+          (diff-review-test--git "mv" "moved.txt" "sub/moved.txt")
+          (diff-review-test--write "sub/new file.txt" "untracked\n")
+          (diff-review-test--write "ita.txt" "intent\n")
+          (diff-review-test--git "add" "-N" "ita.txt")
+          (diff-review-test--write "x.log" "ignored\n")
+          ;; As long as what is staged, in the same second: git reads it again
+          ;; because the index is no newer, which a copy has to say too.
+          (diff-review-test--write "same.txt" "1234\n")
+          (diff-review-test--git "add" "same.txt")
+          (diff-review-test--write "same.txt" "5678\n"))
+        (sleep-for 1.1)
+        (let ((before (diff-review-test--state dir))
+              (base (diff-review-test--head dir))
+              (branch (if (equal dir repo) "main" "feature")))
+          (should (equal (diff-review-test--snapshot (expand-file-name "sub/" dir))
+                         (format "Captured the %s snapshot" branch)))
+          (should (equal (diff-review-test--state dir) before))
+          (should (equal (diff-review-test--statuses)
+                         '(("sub/moved.txt" . "R") ("sub/new file.txt" . "A")
+                           ("a.txt" . "M") ("gone.txt" . "D") ("ita.txt" . "A")
+                           ("same.txt" . "M") ("staged.txt" . "M"))))
+          (should (equal (diff-review--git "show" (concat diff-review--tip ":same.txt")) "5678"))
+          (should (equal (diff-review--git "show" (concat diff-review--tip ":staged.txt"))
+                         "and changed again"))
+          (should (diff-review-test--same-file-p diff-review--root dir))
+          (should (equal (gethash "base" diff-review--data) base))
+          (should (equal (gethash "head" diff-review--data)
+                         (format "refs/diff-review/snapshots/%s/%s" branch base)))
+          (should (diff-review-test--same-file-p
+                   buffer-file-name
+                   (format "%s.git/review/snapshots/%s/%s.json" repo branch base)))
+          (should (equal (diff-review--git "branch" "--contains" diff-review--tip) "")))))))
+
+(ert-deftest diff-review-test-snapshot-does-not-drift ()
+  "Edits, a commit, a rescan and a reopening change nothing in the review."
+  (diff-review-test--with-repo
+    (diff-review-test--snapshot repo)
+    (let* ((tip diff-review--tip)
+           (base diff-review--base)
+           (check (lambda ()
+                    (should (equal (list diff-review--base diff-review--tip) (list base tip)))
+                    (should (equal (diff-review-test--statuses)
+                                   '(("src/b.txt" . "M") ("a.txt" . "M"))))
+                    (diff-review-test--open-path "a.txt")
+                    (should buffer-read-only)
+                    (should (equal (buffer-string) "a\nB\nc\nd\ne\n"))
+                    (diff-review-overview)
+                    (set-buffer (window-buffer)))))
+      (funcall check)
+      (diff-review-test--commit-in repo "a.txt" "rewritten\n" "three")
+      (diff-review-test--write (expand-file-name "src/b.txt" repo) "again\n")
+      (funcall check)
+      (diff-review-refresh)
+      (funcall check)
+      (diff-review-quit)
+      (diff-review-test--reopen repo "main")
+      (funcall check))))
+
+(ert-deftest diff-review-test-snapshot-again ()
+  "A second capture carries the open review on, run from any part of it.
+One after a commit starts a new review and leaves the older one alone."
+  (diff-review-test--with-repo
+    (diff-review-test--write "new.txt" "n\n")
+    (delete-other-windows)
+    (switch-to-buffer "*scratch*")
+    (diff-review-test--snapshot repo)
+    (diff-review--follow)
+    (let* ((review (current-buffer))
+           (base diff-review--base)
+           (first diff-review--tip)
+           (last first)
+           (write (lambda (path text)
+                    (diff-review-test--write (expand-file-name path repo) text)))
+           (thread (lambda (i)
+                     (with-current-buffer review
+                       (let ((comment (aref diff-review--comments i)))
+                         (with-current-buffer
+                             (diff-review--open
+                              (diff-review--file-index (gethash "path" comment)))
+                           (diff-review--thread-lines comment (diff-review--buffer-blob)))))))
+           (again (lambda ()            ; where the user is, in the selected window
+                    (set-buffer (window-buffer))
+                    (diff-review-snapshot)
+                    (should (eq (window-buffer) review))
+                    (set-buffer review)
+                    (should (equal diff-review--base base))
+                    (should-not (equal diff-review--tip last))
+                    (should (equal (diff-review--git "rev-parse" (concat diff-review--tip "^1")
+                                                     (concat diff-review--tip "^2"))
+                                   (concat base "\n" last)))
+                    (setq last diff-review--tip))))
+      (dolist (at '(("a.txt" 5 . 5) ("src/b.txt" 1 . 1)))
+        (diff-review--add-comment (car at) (cdr at)
+                                  (diff-review--git "rev-parse" (concat first ":" (car at)))
+                                  "Why?"))
+      (dolist (path '("a.txt" "src/b.txt" "new.txt"))
+        (diff-review--set-viewed (diff-review--file (diff-review--file-index path)) t))
+      (diff-review--set-verdict "changes")
+      ;; The files move on, and the review with them only when asked to.
+      (funcall write "a.txt" "top\na\nB\nc\nd\ne\n")
+      (funcall write "src/b.txt" "fixed\n")
+      (diff-review-refresh)
+      (should (equal diff-review--tip first))
+      (should (eq (diff-review--turn) 'author))
+      ;; From the overview.
+      (funcall again)
+      (should (eq (diff-review--turn) 'reviewer))
+      (should (string-match-p "changes requested, stale" (buffer-string)))
+      (should (equal (seq-filter (lambda (f) (diff-review--viewed-p f)) diff-review--files)
+                     (list (diff-review--file (diff-review--file-index "new.txt")))))
+      (should (equal (funcall thread 0) '(6 6 nil)))
+      (should (nth 2 (funcall thread 1)))
+      ;; From one of its files, in the throwaway worktree, which gives way to a new one.
+      (should (file-in-directory-p (buffer-file-name (window-buffer))
+                                   (expand-file-name ".git/review/worktrees/" repo)))
+      (funcall write "src/b.txt" "fixed again\n")
+      (funcall again)
+      (diff-review-test--open-path "src/b.txt")
+      (should (equal (buffer-string) "fixed again\n"))
+      ;; From a file there that the review did not open, as xref would.
+      (find-file (expand-file-name "new.txt" (file-name-directory
+                                              (directory-file-name default-directory))))
+      (should-not diff-review-file-mode)
+      (funcall write "src/b.txt" "three\n")
+      (funcall again)
+      ;; From its sidebar.
+      (diff-review--follow)
+      (funcall write "src/b.txt" "four\n")
+      (select-window (diff-review-test--sidebar (selected-window)))
+      (funcall again)
+      ;; With nothing changed since.
+      (should (equal (diff-review-test--in repo #'diff-review-snapshot)
+                     "Nothing changed since the last capture"))
+      (should (equal diff-review--tip last))
+      (should (= (length diff-review--comments) 2))
+      ;; Every blob a comment names is kept.
+      (should (member first (split-string (diff-review--git "rev-list" diff-review--head))))
+      (let ((file buffer-file-name)
+            (json (lambda (file) (with-temp-buffer (insert-file-contents file) (buffer-string))))
+            kept)
+        (setq kept (funcall json file))
+        (diff-review-test--commit-in repo "a.txt" "committed\n" "three")
+        (should (string-match-p
+                 (format "\\`Captured the main snapshot; an older snapshot is kept: main  [-0-9]+ [0-9:]+  %s\\'"
+                         (substring base 0 10))
+                 (diff-review-test--snapshot repo)))
+        (should-not (eq (current-buffer) review))
+        (should (equal diff-review--base (diff-review-test--head repo)))
+        (should (equal (diff-review-test--statuses) '(("src/b.txt" . "M") ("new.txt" . "A"))))
+        (should (equal diff-review--comments []))
+        (should (equal (diff-review--git "rev-parse" (concat "refs/diff-review/snapshots/main/" base))
+                       last))
+        (should (equal (funcall json file) kept)))
+      ;; Ending both gives the window what it showed before them.
+      (diff-review-quit)
+      (should (eq (window-buffer) review))
+      (with-current-buffer review (diff-review-quit))
+      (should (equal (buffer-name (window-buffer)) "*scratch*")))
+    (should (= (length (diff-review--worktrees repo)) 1))))
+
+(ert-deftest diff-review-test-snapshot-in-an-open-review-elsewhere ()
+  "Captured from the worktree, the review open in another window moves too."
+  (diff-review-test--with-repo
+    (delete-other-windows)
+    (diff-review-test--snapshot repo)
+    (let ((review (current-buffer)))
+      (diff-review-test--open-path "src/b.txt")
+      (split-window-right)
+      (other-window 1)
+      (find-file (expand-file-name "a.txt" repo))
+      ;; An agent's write not reread yet: no question about it.
+      (with-temp-file (buffer-file-name review)
+        (insert-file-contents (buffer-file-name review))
+        (set-file-times (buffer-file-name review) (time-add nil 5)))
+      (diff-review-test--write (expand-file-name "src/b.txt" repo) "two\n")
+      (diff-review-test--snapshot repo)
+      (should (eq (window-buffer) review))
+      (other-window 1)
+      (should (equal (with-current-buffer (window-buffer) (buffer-string)) "two\n")))))
+
+(ert-deftest diff-review-test-snapshots-of-worktrees-do-not-mix ()
+  "Each worktree has its own: linked, detached in a folder with a space, and
+detached in a folder named as another worktree's branch."
+  (diff-review-test--with-repo
+    (let* ((base (diff-review-test--head repo))
+           (dirs (list repo
+                       (diff-review-test--worktree repo "wt" "-b" "feature")
+                       (diff-review-test--worktree repo "d/my folder" "--detach")
+                       (diff-review-test--worktree repo "d/feature" "--detach")))
+           reviews)
+      (dolist (dir dirs)
+        (diff-review-test--write (expand-file-name "own.txt" dir) dir)
+        (push (progn (diff-review-test--snapshot dir) (current-buffer)) reviews))
+      (should (= (length (seq-uniq reviews)) 4))
+      (should (equal (sort (diff-review-test--snapshot-refs repo) #'string<)
+                     (mapcar (lambda (name) (concat name "/" base))
+                             '("HEAD/feature" "HEAD/my-folder" "feature" "main"))))
+      (should (equal (sort (diff-review-test--snapshot-files repo) #'string<)
+                     (mapcar (lambda (name) (concat name "/" base ".json"))
+                             '("HEAD/feature" "HEAD/my-folder" "feature" "main"))))
+      (cl-loop for review in (reverse reviews)
+               for dir in dirs
+               for name in '("main snapshot" "feature snapshot"
+                             "detached snapshot" "detached snapshot")
+               do (with-current-buffer review
+                    (should (diff-review-test--same-file-p diff-review--root dir))
+                    ;; Two of a name are told apart as `uniquify-buffer-name-style' has it.
+                    (should (string-match-p (format "\\`%s\\(<[^>]+>\\)?\\'" name) (buffer-name)))
+                    (should (equal (diff-review--git "show" (concat diff-review--tip ":own.txt"))
+                                   dir))))
+      ;; The main worktree, detached itself, and a branch a tag shares its name with.
+      (diff-review-test--git "tag" "feature")
+      (diff-review-test--snapshot (nth 1 dirs))
+      (should (eq (current-buffer) (nth 2 reviews)))
+      (let ((default-directory repo)) (diff-review-test--git "checkout" "-q" "--detach"))
+      (diff-review-test--snapshot repo)
+      (should (equal diff-review--head (concat "refs/diff-review/snapshots/HEAD/" base))))))
+
+(ert-deftest diff-review-test-snapshot-needs-no-identity ()
+  (diff-review-test--with-repo
+    (diff-review-test--git "config" "user.useConfigOnly" "true")
+    (let ((process-environment (append '("GIT_CONFIG_GLOBAL=/dev/null" "GIT_CONFIG_NOSYSTEM=1")
+                                       process-environment)))
+      (should-error (diff-review--git-at repo "commit-tree" "HEAD^{tree}" "-m" "x"))
+      (diff-review-test--snapshot repo)
+      (should (equal (diff-review--git "log" "-1" "--format=%an %cn" diff-review--tip)
+                     "diff-review diff-review")))))
+
+(ert-deftest diff-review-test-snapshot-offers-to-save ()
+  "The worktree's buffers alone; a no captures the disk and is named."
+  (diff-review-test--with-repo
+    (diff-review-test--write ".gitignore" "*.log\n")
+    (let ((wt (diff-review-test--worktree repo "wt" "-b" "feature"))
+          (nested (expand-file-name "nested/" repo))
+          (edit (lambda (file)
+                  (with-current-buffer (find-file-noselect file)
+                    (goto-char (point-max))
+                    (insert "unsaved\n"))))
+          asked)
+      (make-directory nested)
+      (let ((default-directory nested)) (diff-review-test--git "init" "-q"))
+      (diff-review-test--commit-in nested "in.txt" "in\n" "one")
+      (dolist (file (list (expand-file-name "a.txt" repo) (expand-file-name "src/b.txt" repo)
+                          (expand-file-name "x.log" repo) (expand-file-name "in.txt" nested)
+                          (expand-file-name "a.txt" wt)))
+        (funcall edit file))
+      (diff-review-test--write "#a.txt#" "auto-saved\n")
+      (cl-letf* ((ask (symbol-function 'map-y-or-n-p))
+                 ((symbol-function 'map-y-or-n-p)
+                  (lambda (prompter actor list &rest rest)
+                    (setq asked (mapcar #'buffer-file-name list))
+                    (apply ask prompter actor list rest))))
+        (let* ((said (diff-review-test--typing (list ?y ?n) (diff-review-test--snapshot repo)))
+               (saved (if (string-suffix-p "a.txt" (car asked)) "a.txt" "src/b.txt"))
+               (left (if (equal saved "a.txt") "src/b.txt" "a.txt"))
+               (has (lambda (path)
+                      (string-suffix-p "\nunsaved"
+                                       (diff-review--git "show" (concat diff-review--tip ":" path))))))
+          (should (equal (sort (mapcar (lambda (f) (file-relative-name (file-truename f)
+                                                                       (file-truename repo)))
+                                       asked)
+                               #'string<)
+                         '("a.txt" "src/b.txt")))
+          (should (equal said (format "Captured the main snapshot; without the unsaved edits in %s; \
+without the contents of the repositories nested" left)))
+          (should (funcall has saved))
+          (should-not (funcall has left))
+          ;; Nor the unsaved text by its auto-save, nor the lock beside the file.
+          (should (file-symlink-p (expand-file-name (concat (file-name-directory left) ".#"
+                                                            (file-name-nondirectory left))
+                                                    repo)))
+          (should (equal (sort (mapcar #'car (diff-review-test--statuses)) #'string<)
+                         '(".gitignore" "a.txt" "nested" "src/b.txt"))))))))
+
+(ert-deftest diff-review-test-snapshot-with-repositories ()
+  "A nested repository and a dirty submodule are named, and open no buffer.
+Hunks and comments are walked past them."
+  (diff-review-test--with-repo
+    (let ((process-environment (append '("GIT_CONFIG_COUNT=1" "GIT_CONFIG_KEY_0=protocol.file.allow"
+                                         "GIT_CONFIG_VALUE_0=always")
+                                       process-environment))
+          (lib (file-name-as-directory (concat (directory-file-name repo) "-lib")))
+          (refused (lambda (path)
+                     (let ((shown (window-buffer)))
+                       (should (string-match-p
+                                (concat path " is a repository")
+                                (cadr (should-error
+                                       (diff-review--in-review
+                                         (diff-review--open (diff-review--file-index path)))
+                                       :type 'user-error))))
+                       (should (eq (window-buffer) shown))
+                       (should-not (seq-some (lambda (b)
+                                               (with-current-buffer b
+                                                 (and (derived-mode-p 'dired-mode)
+                                                      (string-prefix-p (file-truename repo)
+                                                                       (file-truename default-directory)))))
+                                             (buffer-list)))))))
+      (delete-other-windows)
+      (dolist (dir (list lib (expand-file-name "m/nested one/" repo)))
+        (make-directory dir t)
+        (let ((default-directory dir)) (diff-review-test--git "init" "-q"))
+        (diff-review-test--commit-in dir "s.txt" dir "one"))
+      (diff-review-test--git "submodule" "add" "-q" lib "clean")
+      (diff-review-test--git "submodule" "add" "-q" lib "dirty")
+      (diff-review-test--git "submodule" "add" "-q" lib "moved")
+      (diff-review-test--git "commit" "-q" "-m" "submodules")
+      (diff-review-test--write "dirty/s.txt" "changed\n")
+      (diff-review-test--commit-in (expand-file-name "moved/" repo) "s.txt" "moved\n" "two")
+      (diff-review-test--write "a.txt" "changed\n")
+      (diff-review-test--write "z.txt" "z\n")
+      (should (equal (diff-review-test--snapshot repo)
+                     "Captured the main snapshot; without the contents of the repositories dirty, m/nested one"))
+      ;; src/b.txt and a.txt were committed with nothing: they are changes still.
+      (should (equal (diff-review-test--statuses)
+                     '(("m/nested one" . "A") ("src/b.txt" . "M")
+                       ("a.txt" . "M") ("moved" . "M") ("z.txt" . "A"))))
+      (let ((review (current-buffer)))
+        (funcall refused "m/nested one")
+        (funcall refused "moved")
+        (diff-review-next-file)           ; on from the one refused
+        (should (equal (buffer-local-value 'diff-review--file-path (window-buffer)) "z.txt"))
+        (diff-review-test--open-path "a.txt")
+        (diff-review-next-hunk)
+        (should (equal (buffer-local-value 'diff-review--file-path (window-buffer)) "z.txt"))
+        (set-buffer (window-buffer))
+        (diff-review-previous-hunk)
+        (should (equal (buffer-local-value 'diff-review--file-path (window-buffer)) "a.txt"))
+        (with-current-buffer review     ; the repository between the two has one as well
+          (dolist (path '("a.txt" "moved" "z.txt"))
+            (diff-review--add-comment path '(1 . 1) nil "Why?")))
+        (diff-review-test--open-path "a.txt")
+        (diff-review-next-comment)
+        (should (equal (buffer-local-value 'diff-review--file-path (window-buffer)) "z.txt"))
+        (set-buffer (window-buffer))
+        (diff-review-previous-comment)
+        (should (equal (buffer-local-value 'diff-review--file-path (window-buffer)) "a.txt"))
+        (set-buffer review)
+        ;; Its commit is what a mark is of.
+        (diff-review--set-viewed (diff-review--file 0) t)
+        (should (diff-review--viewed-p (diff-review--file 0)))
+        (diff-review-quit))
+      (should (= (length (diff-review--worktrees repo)) 1))
+      ;; Nothing to capture but what is inside one: the refusal names it.
+      (diff-review--git-at repo "add" "--all")
+      (diff-review--git-at repo "-c" "user.name=t" "-c" "user.email=t@t" "commit" "-q" "-m" "all")
+      (should (string-match-p
+               "\\`No changes .* the contents of the repositories dirty\\'"
+               (cadr (should-error (diff-review-test--snapshot repo) :type 'user-error)))))))
+
+(ert-deftest diff-review-test-snapshot-labels ()
+  "The short label shows wherever a branch's name would: not the ref, nor a hash."
+  (diff-review-test--with-repo
+    (delete-other-windows)
+    (diff-review-test--git "checkout" "-q" "-b" "feat/x")
+    (delete-file "src/b.txt")
+    (find-file-noselect "a.txt")        ; the live one, for the names to tell apart
+    (diff-review-test--snapshot repo)
+    (diff-review--follow)
+    (let ((review (current-buffer))
+          (hash "[0-9a-f]\\{12\\}\\|refs/"))
+      (should (equal (buffer-name) "feat/x snapshot"))
+      (goto-char (point-min))
+      (should (equal (buffer-substring (point) (line-end-position))
+                     (format "feat/x snapshot %s %s" (diff-review--glyph "←" "<-")
+                             (substring diff-review--base 0 10))))
+      (with-current-buffer diff-review--sidebar
+        (should (string-match-p "feat/x snapshot" (diff-review-sidebar--header)))
+        (should-not (string-match-p hash (diff-review-sidebar--header)))
+        (should-not (string-match-p hash (buffer-name))))
+      (diff-review-test--open-path "a.txt")
+      (should (equal (buffer-name) "a.txt<feat/x snapshot>"))
+      (should (string-match-p "a\\.txt  feat/x snapshot " (diff-review--file-header)))
+      (should-not (string-match-p hash (diff-review--file-header)))
+      ;; A revision buffer: another review holds the throwaway worktree's file.
+      (with-current-buffer review
+        (let ((blob (diff-review--blob-for (diff-review--file (diff-review--file-index "a.txt")))))
+          (should (equal (buffer-name blob) "*feat/x snapshot: a.txt*")))))
+    (should-not (diff-review--snapshot-label "feature"))
+    (should-not (diff-review--snapshot-label nil))
+    (should (equal (diff-review--snapshot-label "refs/diff-review/snapshots/head/abc")
+                   "head snapshot"))))
+
+(ert-deftest diff-review-test-snapshot-reopen ()
+  "The picker has every worktree's; one without its file starts a new review."
+  (diff-review-test--with-repo
+    (let ((wt (diff-review-test--worktree repo "wt" "-b" "feature"))
+          (base (diff-review-test--head repo)))
+      (should-error (diff-review-test--reopen repo "") :type 'user-error)
+      (diff-review-test--write (expand-file-name "only.txt" wt) "only\n")
+      (diff-review-test--snapshot wt)
+      (diff-review--set-verdict "approved")
+      (let ((review (current-buffer)))
+        (diff-review-test--snapshot repo)
+        (let ((offered (diff-review-test--reopen repo "^feature")))
+          (should (= (length offered) 2))
+          (dolist (line '("main  [-0-9]\\{10\\} [0-9:]\\{5\\}  %s  2 files: a.txt, src/b.txt"
+                          "feature  [-0-9]\\{10\\} [0-9:]\\{5\\}  %s  1 file: only.txt"))
+            (should (seq-find (lambda (name)
+                                (string-match-p (format (concat "\\`" line "\\'")
+                                                        (substring base 0 10))
+                                                name))
+                              offered))))
+        (should (eq (current-buffer) review))
+        ;; From inside a review as well.
+        (cl-letf (((symbol-function 'completing-read)
+                   (lambda (_ names &rest _) (seq-find (lambda (n) (string-prefix-p "main" n)) names))))
+          (diff-review-snapshot t))
+        (set-buffer (window-buffer))
+        (should (equal (buffer-name) "main snapshot"))
+        (let ((file (buffer-file-name review)))
+          (kill-buffer review)
+          (diff-review-test--reopen repo "^feature")
+          (should (eq (diff-review--turn) 'merge))
+          (diff-review-quit)
+          (delete-file file)
+          (diff-review-test--reopen repo "^feature")
+          (should (file-exists-p file))
+          (should (eq (diff-review--turn) 'reviewer))
+          (should (equal diff-review--base base))
+          (should (equal (diff-review-test--statuses) '(("only.txt" . "A"))))
+          (should (diff-review-test--same-file-p diff-review--root wt)))))))
+
+(ert-deftest diff-review-test-snapshot-root-gone ()
+  "A removed worktree's review goes on in the main one, as every review does."
+  (diff-review-test--with-repo
+    (let ((wt (diff-review-test--worktree repo "wt" "-b" "feature")))
+      (diff-review-test--write (expand-file-name "only.txt" wt) "only\n")
+      (diff-review-test--snapshot wt)
+      (diff-review-test--git "worktree" "remove" "--force" wt)
+      (diff-review-snapshot)            ; from its overview, still open
+      (set-buffer (window-buffer))
+      (should (equal (buffer-name) "main snapshot"))
+      (should (diff-review-test--same-file-p diff-review--root repo))
+      (kill-buffer "feature snapshot")
+      (diff-review-test--reopen repo "^feature")
+      (should (diff-review-test--same-file-p diff-review--root repo))
+      (should (equal (diff-review-test--statuses) '(("only.txt" . "A")))))))
+
+(ert-deftest diff-review-test-snapshot-delete ()
+  "The pin, the file and an open review go, and nothing of another snapshot."
+  (diff-review-test--with-repo
+    (let ((wt (diff-review-test--worktree repo "wt" "-b" "feature"))
+          (base (diff-review-test--head repo)))
+      (delete-other-windows)
+      (switch-to-buffer "*scratch*")
+      (should-error (diff-review-test--delete-snapshot repo "" t) :type 'user-error)
+      (diff-review-test--write (expand-file-name "only.txt" wt) "only\n")
+      (diff-review-test--snapshot wt)
+      (let ((other (current-buffer)) (tip diff-review--tip) review file)
+        (diff-review-test--snapshot repo)
+        (setq review (current-buffer) file (buffer-file-name))
+        (diff-review-test--open-path "a.txt")
+        (setq file (buffer-file-name))
+        (diff-review-test--delete-snapshot repo "^main" nil)
+        (should (buffer-live-p review))
+        (should (= (length (diff-review-test--snapshot-refs repo)) 2))
+        ;; From one of its own files.
+        (diff-review-test--delete-snapshot (file-name-directory file) "^main" t)
+        (should-not (buffer-live-p review))
+        (should-not (find-buffer-visiting file))
+        (should-not (file-exists-p file))
+        (should (equal (diff-review-test--snapshot-refs repo) (list (concat "feature/" base))))
+        (should (equal (diff-review-test--snapshot-files repo)
+                       (list (concat "feature/" base ".json"))))
+        (should (buffer-live-p other))
+        (with-current-buffer other
+          (diff-review-refresh)
+          (should (equal diff-review--tip tip)))
+        ;; One with no review open, nor a file.
+        (kill-buffer other)
+        (delete-file (format "%s.git/review/snapshots/feature/%s.json" repo base))
+        (diff-review-test--delete-snapshot repo "^feature" t)
+        (should-not (diff-review-test--snapshot-refs repo))))))
+
+(ert-deftest diff-review-test-snapshot-refused-leaves-nothing ()
+  "No changes, no commit, a conflict, a cancelled save, a file that cannot be
+written: each is said, and leaves no pin, no file and no index."
+  (diff-review-test--with-repo
+    (let* ((temporary-file-directory (concat (directory-file-name repo) "-tmp/"))
+           (refused
+            (lambda (dir type said)
+              (let ((before (and (diff-review--commit-of dir "HEAD")
+                                 (diff-review-test--state dir)))
+                    (err (condition-case err
+                             (progn (diff-review-test--snapshot dir) nil)
+                           ((error quit) err))))
+                (should (memq type (get (car err) 'error-conditions)))
+                (when said (should (string-match-p said (error-message-string err))))
+                (should-not (diff-review-test--snapshot-refs dir))
+                (should-not (diff-review-test--snapshot-files dir))
+                (should-not (directory-files temporary-file-directory nil "[^.]"))
+                (should-not (seq-remove (lambda (f) (equal f "index"))
+                                        (directory-files (expand-file-name ".git" dir) nil "index")))
+                (when before (should (equal (diff-review-test--state dir) before))))))
+           (new (concat temporary-file-directory "../" (file-name-nondirectory (directory-file-name repo))
+                        "-new/")))
+      (make-directory temporary-file-directory)
+      ;; A cancelled save.
+      (let ((buffer (find-file-noselect (expand-file-name "a.txt" repo))))
+        (with-current-buffer buffer (insert "unsaved"))
+        (diff-review-test--typing (list ?\C-g) (funcall refused repo 'quit nil))
+        (with-current-buffer buffer (set-buffer-modified-p nil)))
+      ;; A review file that cannot be written: its folder is a file, then itself a folder.
+      (make-directory (expand-file-name ".git/review/" repo))
+      (let ((block (expand-file-name ".git/review/snapshots" repo)))
+        (write-region "" nil block nil 'quiet)
+        (funcall refused repo 'file-error nil)
+        (delete-file block))
+      (cl-letf (((symbol-function 'json-pretty-print-buffer) (lambda (&rest _) (signal 'quit nil))))
+        (funcall refused repo 'quit nil))
+      ;; No changes.
+      (diff-review-test--git "checkout" "-q" ".")
+      (diff-review-test--write ".git/info/exclude" "*.log\n")
+      (diff-review-test--write "x.log" "ignored\n")
+      (funcall refused repo 'user-error "No changes")
+      ;; A conflict.
+      (diff-review-test--git "checkout" "-q" "-b" "feature")
+      (diff-review-test--commit-in repo "a.txt" "theirs\n" "feature")
+      (diff-review-test--git "checkout" "-q" "main")
+      (diff-review-test--commit-in repo "a.txt" "ours\n" "main")
+      (ignore-errors (diff-review-test--git "merge" "-q" "feature"))
+      (funcall refused repo 'user-error "Unresolved conflicts")
+      ;; No commit.
+      (make-directory new)
+      (let ((default-directory new))
+        (diff-review-test--git "init" "-q")
+        (diff-review-test--write "a.txt" "a\n"))
+      (funcall refused new 'user-error "No commit yet"))
+    (should-error (diff-review-test--snapshot temporary-file-directory) :type 'user-error)))
+
+(ert-deftest diff-review-test-snapshots-at-once ()
+  "Of two captures from the same one, the second fails and loses nothing."
+  (diff-review-test--with-repo
+    (diff-review-test--snapshot repo)
+    (let* ((base diff-review--base) (ref diff-review--head) (last diff-review--tip)
+           (capture (lambda (text)
+                      (diff-review-test--write (expand-file-name "a.txt" repo) text)
+                      (diff-review--capture repo base last)))
+           (one (funcall capture "one\n"))
+           (two (funcall capture "two\n")))
+      (diff-review--pin-snapshot repo ref one last base)
+      (should-error (diff-review--pin-snapshot repo ref two last base))
+      (should (equal (diff-review--commit-of repo ref) one))
+      (should (file-exists-p buffer-file-name))
+      ;; And of two first ones.
+      (should-error (diff-review--pin-snapshot repo ref two nil base))
+      (should (equal (diff-review--commit-of repo ref) one)))))
+
+(ert-deftest diff-review-test-commit-gone ()
+  "A review whose commit is gone says so and shows none of the live files.
+Its comments stay, and it is a review again when the commit is back."
+  (diff-review-test--with-repo
+    (diff-review-test--snapshot repo)
+    (let ((file buffer-file-name) (ref diff-review--head) (tip diff-review--tip))
+      (diff-review--add-comment "a.txt" '(1 . 1) nil "Why this?")
+      (diff-review--set-verdict "approved")
+      (dolist (open (list (lambda ()      ; reopened, then rescanned while open
+                            (diff-review-quit)
+                            (diff-review--git-at repo "update-ref" "-d" ref)
+                            (diff-review-find-file file))
+                          (lambda ()
+                            (diff-review--git-at repo "update-ref" ref tip)
+                            (diff-review-refresh)
+                            (should (= (length diff-review--files) 2))
+                            (diff-review-test--open-path "a.txt")
+                            (diff-review--git-at repo "update-ref" "-d" ref)
+                            (diff-review-refresh)
+                            (diff-review-overview))))
+        (funcall open)
+        (set-buffer (window-buffer))
+        (diff-review--follow)
+        (should (derived-mode-p 'diff-review-mode))
+        (should (equal (buffer-name) "main snapshot"))
+        (should (string-match-p (concat "commit under review is gone: git has no " ref)
+                                (buffer-string)))
+        (should (string-match-p "a.txt:1  .*  Why this\\?" (buffer-string)))
+        (should-not (string-match-p "No changes\\|\"format\"" (buffer-string)))
+        (should (equal diff-review--files []))
+        (should-not (diff-review--file-buffers))
+        (should (string-match-p "gone" (with-current-buffer diff-review--sidebar
+                                         (diff-review-sidebar--header))))
+        (should-error (diff-review-next-file) :type 'user-error)
+        (should-error (diff-review-approve) :type 'user-error)
+        (diff-review--goto-comment (gethash "id" (aref diff-review--comments 0)))
+        (should (derived-mode-p 'diff-review-mode))))))
+
+(ert-deftest diff-review-test-remote-snapshot ()
+  "Over TRAMP: captured, opened, commented on, captured again and deleted."
+  (diff-review-test--with-repo
+    (diff-review-test--write "new.txt" "n\n")
+    (diff-review-test--over-tramp
+      (let ((before (diff-review-test--state repo))
+            (root default-directory))
+        (should (equal (diff-review-test--snapshot (concat root "src/"))
+                       "Captured the main snapshot"))
+        (should (equal (diff-review-test--state repo) before))
+        (should (file-remote-p buffer-file-name))
+        (should (equal diff-review--root root))
+        (should (equal (diff-review-test--statuses)
+                       '(("src/b.txt" . "M") ("a.txt" . "M") ("new.txt" . "A"))))
+        (diff-review-test--open-path "a.txt")
+        (should (equal (buffer-string) "a\nB\nc\nd\ne\n"))
+        (diff-review--in-review
+          (diff-review--add-comment "a.txt" '(5 . 5) (plist-get (diff-review--file 1) :hash) "Why?"))
+        (diff-review-test--write (expand-file-name "a.txt" repo) "top\na\nB\nc\nd\ne\n")
+        (diff-review-snapshot)          ; from the file
+        (set-buffer (window-buffer))
+        (diff-review-test--open-path "a.txt")
+        (should (equal (buffer-string) "top\na\nB\nc\nd\ne\n"))
+        (should (equal (diff-review--thread-span (diff-review-test--thread-overlay)) '(6 . 6)))
+        (diff-review-test--delete-snapshot root "^main" t)
+        (should-not (diff-review-test--snapshot-refs repo))
+        (should-not (diff-review-test--snapshot-files repo))))))
+
+(ert-deftest diff-review-test-snapshot-path-for-an-agent ()
+  "The README's path is the review file of the worktree a shell is in."
+  (diff-review-test--with-repo
+    (let ((wt (diff-review-test--worktree repo "wt" "-b" "feature")))
+      (diff-review-test--write (expand-file-name "only.txt" wt) "only\n")
+      (dolist (at `(("main" . ,repo) ("feature" . ,wt)))
+        (diff-review-test--snapshot (cdr at))
+        (let ((path (with-temp-buffer
+                      (setq default-directory (cdr at))
+                      (call-process "sh" nil t nil "-c"
+                                    (format "printf %%s \"$(git rev-parse --git-common-dir)/review/snapshots/%s/$(git rev-parse HEAD).json\"" (car at)))
+                      (expand-file-name (buffer-string)))))
+          (should (diff-review-test--same-file-p path buffer-file-name)))))))
 
 (provide 'diff-review-test)
 ;;; diff-review-test.el ends here
