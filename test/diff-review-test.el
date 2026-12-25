@@ -14,7 +14,13 @@
 (require 'hl-line)
 (require 'tramp)
 
+(defconst diff-review-test--temp (file-truename temporary-file-directory)
+  "Where the tests' repositories are.")
+
 (defun diff-review-test--git (&rest args)
+  "Run git with ARGS in `default-directory', which has to be a test's."
+  (unless (file-in-directory-p default-directory diff-review-test--temp)
+    (error "Not a test's repository: %s" default-directory))
   (with-temp-buffer
     (unless (zerop (apply #'call-process "git" nil t nil
                           "-c" "user.name=t" "-c" "user.email=t@t" args))
@@ -60,7 +66,8 @@ The repository has two commits and a dirty worktree touching two files."
 
 (defun diff-review-test--worktree (repo name &rest args)
   "Add a worktree of REPO beside it, NAME in its folder's name, with ARGS; its path."
-  (let ((dir (file-name-as-directory (concat (directory-file-name repo) "-" name))))
+  (let ((dir (file-name-as-directory (concat (directory-file-name repo) "-" name)))
+        (default-directory repo))
     (apply #'diff-review-test--git "worktree" "add" "-q" dir args)
     dir))
 
@@ -1462,6 +1469,47 @@ files the worktree's own; a commit on the branch is noticed, and a rescan follow
           (should (diff-review-test--same-file-p buffer-file-name file))
           (should (diff-review--viewed-p (diff-review--file 0)))
           (should-not (diff-review--viewed-p (diff-review--file 1))))))))
+
+(ert-deftest diff-review-test-branch-with-repositories ()
+  "A nested repository a branch adds, and a submodule it removes, open no buffer."
+  (diff-review-test--with-repo
+    (dolist (name '("gone" "nested"))
+      (let ((dir (expand-file-name (concat name "/") repo)))
+        (make-directory dir)
+        (let ((default-directory dir)) (diff-review-test--git "init" "-q"))
+        (diff-review-test--commit-in dir "s.txt" name "one")))
+    (diff-review-test--git "add" "gone")
+    (diff-review-test--git "commit" "-q" "-m" "three")
+    (diff-review-test--git "checkout" "-q" "-b" "feature")
+    (diff-review-test--git "rm" "-q" "--cached" "gone")
+    (diff-review-test--git "add" "nested" "a.txt")
+    (diff-review-test--git "commit" "-q" "-m" "feature")
+    (diff-review-test--git "checkout" "-q" "-f" "main")
+    (delete-other-windows)
+    (diff-review-branch "feature")
+    (let ((review (current-buffer)))
+      (should (equal (mapcar (lambda (f) (plist-get f :status)) diff-review--files)
+                     '("M" "D" "A")))
+      (dolist (i '(1 2))
+        (should (string-match-p "is a repository"
+                                (cadr (should-error (diff-review--open i) :type 'user-error))))
+        (should (eq (window-buffer) review)))
+      (diff-review--open 0)
+      (should (equal (buffer-local-value 'diff-review--file-path (window-buffer)) "a.txt"))
+      (set-buffer (window-buffer))
+      (diff-review-next-hunk)           ; the last: there is no file after it to show
+      (should (equal (buffer-local-value 'diff-review--file-path (window-buffer)) "a.txt")))))
+
+(ert-deftest diff-review-test-branch-gone ()
+  "A review of a deleted branch says so instead of failing."
+  (diff-review-test--with-repo
+    (diff-review-test--open repo ".git/review/x.json" "main" "no-such-branch")
+    (should (string-match-p "commit under review is gone: git has no no-such-branch"
+                            (buffer-string)))
+    (should-not (string-match-p "No changes\\|\"format\"" (buffer-string)))
+    (should (equal diff-review--files []))
+    (should-error (diff-review-next-file) :type 'user-error)
+    (should-error (diff-review-approve) :type 'user-error)))
 
 (ert-deftest diff-review-test-branch-file-and-candidates ()
   "A slash in the branch makes folders; the picker offers the other worktrees' branches."

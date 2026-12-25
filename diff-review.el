@@ -271,6 +271,11 @@ Without a background of its own, it takes `diff-review-comment's.")
     (and (zerop (apply #'process-file "git" nil '(t nil) nil args))
          (string-trim (buffer-string)))))
 
+(defun diff-review--commit-of (root revision)
+  "The full hash of the commit REVISION names in the repository at ROOT, or nil."
+  (let ((default-directory root))
+    (diff-review--git-maybe "rev-parse" "--verify" "--quiet" (concat revision "^{commit}"))))
+
 (defun diff-review--git-path (path directory)
   "Resolve Git's PATH on the same host as DIRECTORY."
   (let ((prefix (file-remote-p directory)))
@@ -338,16 +343,18 @@ main and master that exists, else main."
         (funcall diff-review-default-base))
     diff-review-default-base))
 
-(defun diff-review--parse-name-status (output)
-  "Parse the NUL-separated OUTPUT of `git diff --name-status -M -z'.
-Return a list of (PATH STATUS OLD-PATH)."
+(defun diff-review--parse-raw (output)
+  "Parse the NUL-separated OUTPUT of `git diff --raw -M -z'.
+Return a list of (PATH STATUS OLD-PATH REPOSITORY), the last non-nil for
+a submodule or a nested repository, which git has as one entry."
   (let ((fields (split-string output "\0" t)) result)
     (while fields
-      (let ((status (substring (pop fields) 0 1)))
-        (if (member status '("R" "C"))
-            (let ((old (pop fields)) (new (pop fields)))
-              (push (list new status old) result))
-          (push (list (pop fields) status nil) result))))
+      (pcase-let* ((`(,old-mode ,mode ,_ ,_ ,status) (split-string (pop fields) " "))
+                   (status (substring status 0 1))
+                   (old (and (member status '("R" "C")) (pop fields))))
+        (push (list (pop fields) status old
+                    (string-suffix-p "160000" (if (equal status "D") old-mode mode)))
+              result)))
     (nreverse result)))
 
 (defun diff-review--parse-numstat (output)
@@ -399,22 +406,33 @@ the branch may have moved on since."
         (split-string (buffer-string) "\n" t))))))
 
 (defun diff-review--scan ()
-  "Fill the file vector from git: a handful of calls for any number of files."
+  "Fill the file vector from git: a handful of calls for any number of files.
+It is empty when the commit under review is gone, never the worktree's."
   (setq diff-review--head-name (or diff-review--head
-                                   (diff-review--git "rev-parse" "--abbrev-ref" "HEAD"))
-        diff-review--base
+                                   (diff-review--git "rev-parse" "--abbrev-ref" "HEAD")))
+  (diff-review--follow-tip)
+  (if (diff-review--gone-p)
+      (setq diff-review--base nil diff-review--files [] diff-review--index nil)
+    (diff-review--scan-files)))
+
+(defun diff-review--gone-p ()
+  "Whether the review names a head git has no commit for, a deleted one's."
+  (and diff-review--head (not diff-review--tip)))
+
+(defun diff-review--scan-files ()
+  "Fill the file vector with what changed from the merge base to the tip."
+  (setq diff-review--base
         (condition-case err
             (diff-review--git "merge-base" diff-review--base-name
                               (or diff-review--head "HEAD"))
           (error (user-error "No merge base with base %S: set \"base\" in the review \
 file, or `diff-review-default-base' for new reviews (%s)"
                              diff-review--base-name (error-message-string err)))))
-  (diff-review--follow-tip)
   (let* ((shown (and diff-review--index   ; keeps its place by path: the index may move
                      (< diff-review--index (length diff-review--files))
                      (plist-get (diff-review--file) :path)))
-         (changed (diff-review--parse-name-status
-                   (apply #'diff-review--git "diff" "--name-status" "-M" "-z"
+         (changed (diff-review--parse-raw
+                   (apply #'diff-review--git "diff" "--raw" "-M" "-z"
                           (diff-review--range))))
          ;; A commented file the diff has not is in the review too, unchanged.
          (commented (diff-review--commented-paths (mapcar #'car changed)))
@@ -433,9 +451,9 @@ file, or `diff-review-default-base' for new reviews (%s)"
     (setq diff-review--files
           (vconcat
            (mapcar (lambda (entry)
-                     (pcase-let ((`(,path ,status ,old) entry))
+                     (pcase-let ((`(,path ,status ,old ,repository) entry))
                        (let ((stat (gethash path numstat)))
-                         (list :path path :status status :old old
+                         (list :path path :status status :old old :repository repository
                                :added (or (car stat) 0) :removed (or (cdr stat) 0)
                                :hash (cdr (assoc path hashes))))))
                    entries)))
@@ -448,8 +466,7 @@ throwaway worktree is of one commit, so a moved tip supersedes it: a new
 one is added when a file needs it, and this one goes once the rescan has
 given its windows the new files, see `diff-review--load'."
   (let ((tip (and diff-review--head
-                  (diff-review--git "rev-parse" "--verify"
-                                    (concat diff-review--head "^{commit}")))))
+                  (diff-review--commit-of diff-review--root diff-review--head))))
     (when (and diff-review--worktree (not (equal tip diff-review--tip)))
       (setq diff-review--superseded diff-review--worktree
             diff-review--worktree nil))
@@ -647,7 +664,7 @@ The review buffer must be current."
   "Write the verdict STATE on the tip the review shows, and redraw.
 The review buffer must be current."
   (let ((tip (or diff-review--tip
-                 (user-error "A verdict is on a commit: this review is of the worktree"))))
+                 (user-error "A verdict is on a commit, and this review has none"))))
     (unless (verify-visited-file-modtime) ; someone else wrote it: take theirs first
       (diff-review--revert))
     ;; The same table: keys this does not know stay, as everywhere in the file.
@@ -726,11 +743,14 @@ then the thread is outdated, as a pull request page says."
         (open (diff-review--open-count diff-review--comments))
         (verdict (diff-review--verdict-text)))
     (concat
-     (format "%d/%d viewed  %s"
-             (seq-count #'diff-review--viewed-p diff-review--files)
-             (length diff-review--files)
-             (diff-review--counts (diff-review--sum diff-review--files :added)
-                                  (diff-review--sum diff-review--files :removed)))
+     (if (diff-review--gone-p)
+         (propertize (format "the commit under review is gone: git has no %s" diff-review--head)
+                     'face 'warning)
+       (format "%d/%d viewed  %s"
+               (seq-count #'diff-review--viewed-p diff-review--files)
+               (length diff-review--files)
+               (diff-review--counts (diff-review--sum diff-review--files :added)
+                                    (diff-review--sum diff-review--files :removed))))
      (if (zerop n) ""
        (format "  %d comment%s, %d open" n (if (= n 1) "" "s") open))
      (if (string-empty-p verdict) "" (concat "  " verdict))
@@ -740,6 +760,10 @@ then the thread is outdated, as a pull request page says."
                                    (substring diff-review--moved 0 7))
                            'face 'warning)
                " " (diff-review--key-hints '((diff-review-refresh . "rescan"))))))))
+
+(defun diff-review--short-hash (revision)
+  "REVISION, abbreviated when it is a full hash."
+  (if (string-match-p "\\`[0-9a-f]\\{40,\\}\\'" revision) (substring revision 0 10) revision))
 
 (defun diff-review--comment-mark (path)
   "The mark a list line carries for PATH's open threads, or an empty string."
@@ -847,9 +871,9 @@ A directory holding only a directory is merged with it, as in a/b."
 
 (defun diff-review--insert-files ()
   "Insert the file tree, inside a root section."
-  (if (zerop (length diff-review--files))
-      (insert (propertize "No changes.\n" 'face 'shadow))
-    (diff-review--insert-tree (diff-review--tree) "")))
+  (cond ((> (length diff-review--files) 0) (diff-review--insert-tree (diff-review--tree) ""))
+        ((diff-review--in-review (diff-review--gone-p)))   ; the summary says so
+        (t (insert (propertize "No changes.\n" 'face 'shadow)))))
 
 (defun diff-review--comment-line (comment)
   "The overview line of COMMENT: where it is, who wrote it, how it starts."
@@ -922,15 +946,20 @@ in a section of its own."
     (erase-buffer)
     (magit-insert-section (diff-review-root)
       (insert (propertize (format "%s %s %s" diff-review--head-name
-                                  (diff-review--glyph "←" "<-") diff-review--base-name)
+                                  (diff-review--glyph "←" "<-")
+                                  (diff-review--short-hash diff-review--base-name))
                           'face 'diff-review-title)
               "\n\n"
-              (propertize (format "%d file%s changed" n (if (= n 1) "" "s")) 'face 'bold)
-              ", "
+              (if (diff-review--gone-p) ""
+                (concat (propertize (format "%d file%s changed" n (if (= n 1) "" "s")) 'face 'bold)
+                        ", "))
               (diff-review--summary) "\n"
-              (propertize (format "%s\nmerge-base %s\n%s\n"
+              (propertize (format "%s\n%s%s\n"
                                   (abbreviate-file-name diff-review--root)
-                                  (substring diff-review--base 0 10)
+                                  (if diff-review--base
+                                      (format "merge-base %s\n"
+                                              (diff-review--short-hash diff-review--base))
+                                    "")
                                   (abbreviate-file-name buffer-file-name))
                           'face 'shadow)
               "\n")
@@ -983,8 +1012,7 @@ the next rescan."
       (with-current-buffer (window-buffer window)
         (when (and (derived-mode-p 'diff-review-mode) diff-review--head)
           (let* ((tip (ignore-errors
-                        (diff-review--git "rev-parse" "--verify"
-                                          (concat diff-review--head "^{commit}"))))
+                        (diff-review--commit-of diff-review--root diff-review--head)))
                  (moved (and tip (not (equal tip diff-review--tip)) tip)))
             (unless (equal moved diff-review--moved)
               (setq diff-review--moved moved)
@@ -1604,7 +1632,7 @@ review buffer must be current."
     (when (buffer-live-p buffer)        ; not dropped for an earlier one
       (let* ((path (buffer-local-value 'diff-review--file-path buffer))
              (file (and-let* ((i (diff-review--file-index path))) (diff-review--file i))))
-        (if (null file)
+        (if (or (null file) (plist-get file :repository))
             (diff-review--drop buffer)
           (let ((shown (diff-review--file-buffer file)))
             (unless (eq shown buffer)
@@ -1615,10 +1643,15 @@ review buffer must be current."
 
 (defun diff-review--open (i)
   "Show file I in the main window, at its first hunk, and sync the lists.
-Returns its buffer.  The review buffer must be current."
+Returns its buffer; a repository has none to show, which is an error.
+The review buffer must be current."
   (unless (< -1 i (length diff-review--files))
     (user-error "The review has no files"))
   (setq diff-review--index i)
+  (when (plist-get (diff-review--file i) :repository)
+    (diff-review--render-all)
+    (user-error "%s is a repository of its own: the review has its commit, not its files"
+                (plist-get (diff-review--file i) :path)))
   (let* ((file (diff-review--file i))
          (path (plist-get file :path))
          (buffer (diff-review--file-buffer file)))
@@ -2108,10 +2141,16 @@ The table at point may be stale once someone else's write is taken."
                  (vconcat (seq-remove (lambda (c) (equal (gethash "id" c) id))
                                       diff-review--comments)))))))))
 
-(defun diff-review--file-with-comments (from step)
-  "The index of the nearest file with comments from FROM, going STEP, or nil."
+(defun diff-review--nearest-file (from step &optional commented)
+  "The index of the nearest file from FROM, going STEP, or nil.
+A repository has no lines to walk to; COMMENTED passes a file without
+comments over too."
   (diff-review--in-review
-    (seq-find (lambda (i) (diff-review--file-comments (plist-get (diff-review--file i) :path)))
+    (seq-find (lambda (i)
+                (let ((file (diff-review--file i)))
+                  (and (not (plist-get file :repository))
+                       (or (not commented)
+                           (diff-review--file-comments (plist-get file :path))))))
               (number-sequence (+ from step)
                                (if (> step 0) (1- (length diff-review--files)) 0)
                                step))))
@@ -2126,7 +2165,7 @@ The table at point may be stale once someone else's write is taken."
                            (funcall (if forward #'> #'<) (car (diff-review--thread-span o)) line))
                          threads))
          (i (and (not next)
-                 (diff-review--file-with-comments (diff-review--this-index) step))))
+                 (diff-review--nearest-file (diff-review--this-index) step t))))
     (cond (next (diff-review--goto-line (car (diff-review--thread-span next))))
           (i (with-current-buffer (diff-review--in-review (diff-review--open i))
                (when-let* ((threads (diff-review--thread-overlays)))
@@ -2226,10 +2265,10 @@ shares is shown once, in front."
          (next (seq-find (lambda (h) (> (diff-review--hunk-line h) line))
                          diff-review--hunks)))
     (cond (next (diff-review--goto-hunk next))
-          (t (let ((i (diff-review--this-index)))
+          (t (let ((i (diff-review--nearest-file (diff-review--this-index) 1)))
                (diff-review--in-review
-                 (if (< i (1- (length diff-review--files)))
-                     (diff-review--open (1+ i))
+                 (if i
+                     (diff-review--open i)
                    (message "Last hunk of the last file"))))))))
 
 (defun diff-review-previous-hunk ()
@@ -2239,11 +2278,11 @@ shares is shown once, in front."
          (prev (seq-find (lambda (h) (< (diff-review--hunk-line h) line))
                          (reverse diff-review--hunks))))
     (cond (prev (diff-review--goto-hunk prev))
-          (t (let ((i (diff-review--this-index)))
+          (t (let ((i (diff-review--nearest-file (diff-review--this-index) -1)))
                (diff-review--in-review
-                 (if (> i 0)
+                 (if i
                      (progn
-                       (diff-review--open (1- i))
+                       (diff-review--open i)
                        (when diff-review--hunks
                          (diff-review--goto-hunk (car (last diff-review--hunks)))))
                    (message "First hunk of the first file"))))))))
