@@ -1465,7 +1465,8 @@ review shows what git has."
 (defun diff-review--held-p (worktree)
   "Whether a running Emacs holds WORKTREE: its lock names a live process.
 Reviews in another Emacs are not this one's to end; a killed one's are."
-  (let ((reason (plist-get worktree :locked)))
+  (let ((reason (plist-get worktree :locked))
+        (default-directory temporary-file-directory))   ; the pid is this host's, not git's
     (and reason
          (string-match "\\`diff-review \\([0-9]+\\)\\'" reason)
          (process-attributes (string-to-number (match-string 1 reason))))))
@@ -1476,7 +1477,7 @@ Only what git lists as a worktree goes: a folder under the throwaways'
 that is not one, a branch's review file in review/worktrees/..., stays."
   (ignore-errors
     (diff-review--git "worktree" "remove" "--force" "--force"
-                      (directory-file-name (plist-get worktree :path)))))
+                      (file-local-name (directory-file-name (plist-get worktree :path))))))
 
 (defun diff-review--remove-worktree (dir)
   "Remove the throwaway worktree DIR, which this Emacs added and locked.
@@ -1516,10 +1517,9 @@ commit's, this one gets none.  The review buffer must be current."
       (diff-review--git "worktree" "prune")
       (unless (file-directory-p worktree)
         (make-directory (diff-review--throwaway-dir) t)
-        (diff-review--git "worktree" "add" "--quiet" "--detach"
-                          (directory-file-name worktree) diff-review--tip)
-        (diff-review--git "worktree" "lock" "--reason" (diff-review--lock-reason)
-                          (directory-file-name worktree))
+        (let ((name (file-local-name (directory-file-name worktree))))   ; git's, on its host
+          (diff-review--git "worktree" "add" "--quiet" "--detach" name diff-review--tip)
+          (diff-review--git "worktree" "lock" "--reason" (diff-review--lock-reason) name))
         (setq diff-review--worktree worktree))))
   diff-review--worktree)
 
@@ -1834,16 +1834,21 @@ objects, so the diff that follows a thread once the file changes has
 something to start from."
   (or diff-review--blob
       (let ((default-directory (diff-review--in-review diff-review--root))
-            (path diff-review--file-path))
-        (save-restriction
-          (widen)
-          (string-trim
-           (with-output-to-string
-             ;; stderr dropped: with -w git may warn there, e.g. about line endings
-             (unless (zerop (call-process-region (point-min) (point-max) "git" nil
-                                                 (list standard-output nil) nil
-                                                 "hash-object" "-w" "--stdin" "--path" path))
-               (error "Git hash-object failed"))))))))
+            (path diff-review--file-path)
+            ;; `process-file' takes its input from a file; `call-process-region' runs here,
+            ;; not on the repository's host.
+            (text (make-temp-file "diff-review")))
+        (unwind-protect
+            (progn
+              (let ((coding-system-for-write (cdr default-process-coding-system)))
+                (write-region nil nil text nil 'quiet))   ; all of it, narrowed or not
+              (with-temp-buffer
+                ;; stderr dropped: with -w git may warn there, e.g. about line endings
+                (unless (zerop (process-file "git" text '(t nil) nil
+                                             "hash-object" "-w" "--stdin" "--path" path))
+                  (error "Git hash-object failed"))
+                (string-trim (buffer-string))))
+          (delete-file text)))))
 
 (defun diff-review--thread-lines (comment blob)
   "Where COMMENT draws in a buffer showing BLOB: (FIRST LAST STALE).

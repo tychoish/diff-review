@@ -142,6 +142,54 @@ The repository has two commits and a dirty worktree touching two files."
     (cl-letf (((symbol-function 'process-file) (lambda (&rest _) 128)))
       (should-not (diff-review--toplevel (concat prefix "/outside/"))))))
 
+;; A real TRAMP connection, to a shell on this machine, as TRAMP's own tests make one.
+
+(defmacro diff-review-test--over-tramp (&rest body)
+  "Run BODY with `default-directory', a folder here, reached through TRAMP."
+  (declare (indent 0))
+  `(let ((tramp-methods
+          (cons '("mock" (tramp-login-program "sh") (tramp-login-args (("-i")))
+                  (tramp-remote-shell "/bin/sh") (tramp-remote-shell-args ("-c"))
+                  (tramp-connection-timeout 10))
+                tramp-methods))
+         (tramp-persistency-file-name nil)
+         (tramp-verbose 1)
+         (default-directory (format "/mock:%s:%s" (system-name) (file-truename default-directory))))
+     (unwind-protect (progn ,@body)
+       (dolist (buffer (buffer-list))
+         (when (and (buffer-live-p buffer)
+                    (or (provided-mode-derived-p (buffer-local-value 'major-mode buffer)
+                                                 'diff-review-mode)
+                        (and (buffer-file-name buffer) (file-remote-p (buffer-file-name buffer)))))
+           (kill-buffer buffer)))
+       (tramp-cleanup-all-connections))))
+
+(ert-deftest diff-review-test-remote-branch-review ()
+  "Over TRAMP a file opens from the throwaway worktree, takes a thread, and goes."
+  (diff-review-test--with-repo
+    (diff-review-test--git "checkout" "-q" "-f" "-b" "feature")
+    (diff-review-test--commit-in repo "a.txt" "a\nB\nc\nd\nE\n" "feature one")
+    (diff-review-test--git "checkout" "-q" "main")
+    (diff-review-test--over-tramp
+      (diff-review-branch "feature")
+      (let ((review (current-buffer)))
+        (diff-review--open 0)
+        (should (file-remote-p buffer-file-name))
+        (should buffer-read-only)
+        (should (equal (buffer-string) "a\nB\nc\nd\nE\n"))
+        (diff-review--in-review
+          (diff-review--add-comment "a.txt" '(5 . 5) (plist-get (diff-review--file 0) :hash) "Why?"))
+        (should (diff-review-test--thread-overlay))
+        ;; Its lock names a process of this host, so that is where to look for it.
+        (with-current-buffer review
+          (cl-letf (((symbol-function 'process-attributes)
+                     (lambda (pid)
+                       (and (not (file-remote-p default-directory)) (= pid (emacs-pid))))))
+            (should (diff-review--held-p
+                     (car (last (diff-review--worktrees diff-review--root)))))))
+        (diff-review-quit)))
+    (should (= (length (diff-review--worktrees repo)) 1))))
+
 (defun diff-review-test--open (repo &optional name base head)
   "Visit review NAME in REPO in the selected window, and settle the sidebar."
   (diff-review-find-file (expand-file-name (or name "review.json") repo) repo
