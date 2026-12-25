@@ -41,12 +41,12 @@ always asks.
 reviews what it captured, so the diff, the comments and the verdict stay put
 while the files go on changing: comment, let the agent fix, capture again,
 commit when it is right. Staged, unstaged and untracked files are in it,
-ignored ones and Emacs's own lock and auto-save files are not, and the index,
-the stash and the branches are left alone. Capturing again on the same commit
-continues the review, as a push does a pull request: threads follow their
-lines or read outdated, and viewed marks clear for the files that changed.
-When `HEAD` has moved, by a commit, a pull or a rebase, it starts a new review
-and says which older one it leaves.
+ignored ones are not, nor any named `.#*` or `#*#`, the names of Emacs's lock
+and auto-save files; the index, the stash and the branches are left alone.
+Capturing again on the same commit continues the review, as a push does a pull
+request: threads follow their lines or read outdated, and viewed marks clear
+for the files that changed. When `HEAD` has moved, by a commit, a pull or a
+rebase, it starts a new review and says which older one it leaves.
 
 `C-u M-x diff-review-snapshot` reopens an earlier snapshot, any worktree's, and
 `M-x diff-review-snapshot-delete` deletes one with its review; until then it

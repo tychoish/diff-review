@@ -2744,9 +2744,10 @@ take, ignored ones and another repository's, are not asked about."
 
 (defun diff-review--capture (root base last)
   "Commit what the worktree at ROOT has, on top of BASE and on no branch.
-Returns the commit, or LAST, the capture before or nil, when nothing
-changed since.  Through a copy of the index: `git stash create' leaves
-untracked files out, and fails on an intent-to-add one."
+Returns the commit; LAST, the capture before or nil, when nothing changed
+since; or nil when nothing differs from BASE.  Through a copy of the
+index: `git stash create' leaves untracked files out, and fails on an
+intent-to-add one."
   (let* ((default-directory root)
          (tree (lambda (commit) (diff-review--git-at root "rev-parse" (concat commit "^{tree}"))))
          (index (diff-review--git-path (diff-review--git-at root "rev-parse" "--git-path" "index")
@@ -2763,7 +2764,7 @@ untracked files out, and fails on an intent-to-add one."
           (diff-review--git-at root "add" "--all" "--" "."
                                ":(exclude,glob)**/.#*" ":(exclude,glob)**/#*#")
           (setq captured (diff-review--git-at root "write-tree"))
-          (cond ((equal captured (funcall tree base)) (user-error "No changes to take a snapshot of"))
+          (cond ((equal captured (funcall tree base)) nil)
                 ((and last (equal captured (funcall tree last))) last)
                 (t (apply #'diff-review--git-at root
                           "-c" "user.name=diff-review" "-c" "user.email=diff-review@localhost"
@@ -2818,7 +2819,8 @@ One without its file starts over, with a new one."
 (defun diff-review-snapshot (&optional pick)
   "Capture this worktree's uncommitted changes and review them.
 The review is of what was captured, untracked files too and ignored ones
-not, whatever happens to the files afterwards.  Capturing again on the
+not, whatever happens to the files afterwards.  Files named .#* and #*#,
+as Emacs's locks and auto-saves are, are left out.  Capturing again on the
 same commit carries the review on: threads follow their lines or read
 outdated, and marks clear on the files that changed.  On another commit
 it starts a new review.  Nothing in the worktree, the index or the
@@ -2840,7 +2842,12 @@ With PICK, interactively a prefix argument, reopen an earlier one."
              (older (and (not last)
                          (seq-find (lambda (snapshot) (equal (plist-get snapshot :name) name))
                                    (diff-review--snapshots root))))
-             (commit (diff-review--capture root base last)))
+             (commit (or (diff-review--capture root base last)
+                         (user-error "No changes to take a snapshot of%s"
+                                     (if uncaptured
+                                         (concat ", but for the contents of the repositories "
+                                                 (string-join uncaptured ", "))
+                                       "")))))
         (unless (equal commit last)
           (diff-review--pin-snapshot root ref commit last base))
         (diff-review--visit-snapshot root ref)

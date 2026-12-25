@@ -2428,7 +2428,7 @@ without the contents of the repositories nested" left)))
 
 (ert-deftest diff-review-test-snapshot-with-repositories ()
   "A nested repository and a dirty submodule are named, and open no buffer.
-Hunks are walked past them."
+Hunks and comments are walked past them."
   (diff-review-test--with-repo
     (let ((process-environment (append '("GIT_CONFIG_COUNT=1" "GIT_CONFIG_KEY_0=protocol.file.allow"
                                          "GIT_CONFIG_VALUE_0=always")
@@ -2479,12 +2479,27 @@ Hunks are walked past them."
         (set-buffer (window-buffer))
         (diff-review-previous-hunk)
         (should (equal (buffer-local-value 'diff-review--file-path (window-buffer)) "a.txt"))
+        (with-current-buffer review     ; the repository between the two has one as well
+          (dolist (path '("a.txt" "moved" "z.txt"))
+            (diff-review--add-comment path '(1 . 1) nil "Why?")))
+        (diff-review-test--open-path "a.txt")
+        (diff-review-next-comment)
+        (should (equal (buffer-local-value 'diff-review--file-path (window-buffer)) "z.txt"))
+        (set-buffer (window-buffer))
+        (diff-review-previous-comment)
+        (should (equal (buffer-local-value 'diff-review--file-path (window-buffer)) "a.txt"))
         (set-buffer review)
         ;; Its commit is what a mark is of.
         (diff-review--set-viewed (diff-review--file 0) t)
         (should (diff-review--viewed-p (diff-review--file 0)))
         (diff-review-quit))
-      (should (= (length (diff-review--worktrees repo)) 1)))))
+      (should (= (length (diff-review--worktrees repo)) 1))
+      ;; Nothing to capture but what is inside one: the refusal names it.
+      (diff-review--git-at repo "add" "--all")
+      (diff-review--git-at repo "-c" "user.name=t" "-c" "user.email=t@t" "commit" "-q" "-m" "all")
+      (should (string-match-p
+               "\\`No changes .* the contents of the repositories dirty\\'"
+               (cadr (should-error (diff-review-test--snapshot repo) :type 'user-error)))))))
 
 (ert-deftest diff-review-test-snapshot-labels ()
   "The short label shows wherever a branch's name would: not the ref, nor a hash."
