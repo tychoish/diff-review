@@ -1957,5 +1957,33 @@ file, the overview, the sidebar's and the file's headers."
     (should-error (diff-review-approve) :type 'user-error)
     (should-not (diff-review-test--verdict (current-buffer)))))
 
+(ert-deftest diff-review-test-file-mode-next-file-and-menu-bindings ()
+  "File mode binds next/previous file and transient menu; menu keys are unique."
+  (should (eq (keymap-lookup diff-review-file-command-map "f") #'diff-review-next-file))
+  (should (eq (keymap-lookup diff-review-file-command-map "b") #'diff-review-previous-file))
+  (should (eq (keymap-lookup diff-review-file-command-map "m") nil))
+  (should (eq (keymap-lookup diff-review-file-command-map "?") #'diff-review-menu))
+  (should (eq (keymap-lookup diff-review-mode-map "?") #'diff-review-menu))
+  (should (commandp #'diff-review-menu))
+  (let ((keys nil))
+    (cl-labels ((walk (node)
+                  (cond
+                   ((and (listp node) (plist-get node :key))
+                    (let ((key (plist-get node :key)))
+                      (should-not (member key keys))
+                      (push key keys)))
+                   ((consp node) (walk (car node)) (walk (cdr node)))
+                   ((vectorp node) (mapc #'walk node)))))
+      (walk (get 'diff-review-menu 'transient--layout)))
+    (should (> (length keys) 0)))
+  (diff-review-test--with-repo
+    (diff-review-test--open repo)
+    (diff-review-next-file)
+    (should (equal (plist-get (diff-review--in-review (diff-review--file)) :path) "src/b.txt"))
+    (execute-kbd-macro (kbd (concat diff-review-command-prefix " f")))
+    (should (equal (plist-get (diff-review--in-review (diff-review--file)) :path) "a.txt"))
+    (execute-kbd-macro (kbd (concat diff-review-command-prefix " b")))
+    (should (equal (plist-get (diff-review--in-review (diff-review--file)) :path) "src/b.txt"))))
+
 (provide 'diff-review-test)
 ;;; diff-review-test.el ends here

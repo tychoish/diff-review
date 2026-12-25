@@ -89,6 +89,7 @@
 (require 'json)
 (require 'diff-mode)
 (require 'magit-section)
+(require 'transient)
 
 (defgroup diff-review nil
   "Review a git diff from a review file."
@@ -1147,6 +1148,7 @@ the mode its name picks, and back.  Unsaved JSON is saved first, or kept."
   "D" #'diff-review-delete-comment
   "A" #'diff-review-approve
   "C" #'diff-review-request-changes
+  "?" #'diff-review-menu
   "C-c C-c" #'diff-review-toggle-raw
   "q" #'diff-review-quit)
 
@@ -2338,9 +2340,11 @@ RESET starts from the first hunk of the file."
 (defvar-keymap diff-review-file-command-map
   :doc "The commands of `diff-review-file-mode', under `diff-review-command-prefix'."
   ;; These commands also run in, or return to, buffers with their own keys.
-  :repeat (:exit (diff-review-overview diff-review-quit diff-review-toggle-sidebar))
+  :repeat (:exit (diff-review-overview diff-review-quit diff-review-toggle-sidebar diff-review-menu))
   "n" #'diff-review-next-hunk
   "p" #'diff-review-previous-hunk
+  "f" #'diff-review-next-file
+  "b" #'diff-review-previous-file
   "v" #'diff-review-viewed-and-next
   "d" #'diff-review-toggle-inline-removed
   "z" #'diff-review-toggle-focus
@@ -2354,7 +2358,39 @@ RESET starts from the first hunk of the file."
   "P" #'diff-review-previous-comment
   "t" #'diff-review-toggle-sidebar
   "l" #'diff-review-overview
+  "?" #'diff-review-menu
   "q" #'diff-review-quit)
+
+(transient-define-prefix diff-review-menu ()
+  "Transient menu for diff-review commands."
+  [["Navigate"
+    ("n" "Next hunk" diff-review-next-hunk)
+    ("p" "Previous hunk" diff-review-previous-hunk)
+    ("f" "Next file" diff-review-next-file)
+    ("b" "Previous file" diff-review-previous-file)
+    ("u" "Next unviewed" diff-review-next-unviewed)
+    ("l" "Overview" diff-review-overview)
+    ("N" "Next thread" diff-review-next-comment)
+    ("P" "Previous thread" diff-review-previous-comment)]
+   ["Review"
+    ("v" "Toggle viewed" diff-review-toggle-viewed)
+    ("V" "Viewed and next" diff-review-viewed-and-next)
+    ("g" "Refresh" diff-review-refresh)
+    ("A" "Approve" diff-review-approve)
+    ("C" "Request changes" diff-review-request-changes)]
+   ["Comments"
+    ("c" "Comment on line/region" diff-review-comment)
+    ("F" "Comment on file" diff-review-comment-file)
+    ("r" "Reply to thread" diff-review-reply)
+    ("x" "Resolve/reopen thread" diff-review-toggle-resolved)
+    ("D" "Delete thread" diff-review-delete-comment)
+    ("o" "Toggle threads" diff-review-toggle-threads)]
+   ["View"
+    ("z" "Toggle focus" diff-review-toggle-focus)
+    ("d" "Toggle removed lines" diff-review-toggle-inline-removed)
+    ("t" "Toggle sidebar" diff-review-toggle-sidebar)
+    ("J" "Toggle raw JSON" diff-review-toggle-raw)
+    ("q" "Quit review" diff-review-quit)]])
 
 (defvar diff-review-file-mode-map (make-sparse-keymap)
   "Keymap for `diff-review-file-mode'.
@@ -2456,6 +2492,7 @@ Set it before Evil or this package loads; nil leaves Evil untouched."
         "D" #'diff-review-delete-comment
         "A" #'diff-review-approve
         "C" #'diff-review-request-changes
+        "?" #'diff-review-menu
         "q" (if (eq map diff-review-sidebar-mode-map)
                 #'diff-review-toggle-sidebar
               #'diff-review-quit)))))
