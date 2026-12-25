@@ -26,18 +26,23 @@ jobs:
 
       - name: Lint Source Code
         uses: tychoish/elisp-ci/lint@main
+        with:
+          elpaish: true
+          dependencies: "mcpkit"
 
       - name: Run ERT Tests
         uses: tychoish/elisp-ci@main
         with:
-          dependencies: "magit"
-          test-files: "test/diff-review-magit-test.el"
+          elpaish: true
+          dependencies: "magit mcpkit"
+          test-files: "test/diff-review-magit-test.el test/diff-review-mcp-test.el"
 
       - name: Measure Code Coverage
         uses: tychoish/elisp-ci/coverage@main
         with:
-          dependencies: "magit"
-          test-files: "test/diff-review-magit-test.el"
+          elpaish: true
+          dependencies: "magit mcpkit"
+          test-files: "test/diff-review-magit-test.el test/diff-review-mcp-test.el"
           report-format: "lcov"
           output-file: "coverage/lcov.info"
 
