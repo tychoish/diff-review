@@ -25,5 +25,5 @@ check: .deps/ok
 	$(MAGIT) --eval '(setq byte-compile-error-on-warn t)' -f batch-byte-compile diff-review-magit.el
 	rm -f diff-review.elc diff-review-magit.elc
 	$(BATCH) --eval '(checkdoc-file "diff-review.el")' --eval '(checkdoc-file "diff-review-magit.el")'
-	$(BATCH) -l test/diff-review-test.el -f ert-run-tests-batch-and-exit
+	$(BATCH) -l test/diff-review-test.el -l test/diff-review-fork-test.el -f ert-run-tests-batch-and-exit
 	$(MAGIT) -l test/diff-review-magit-test.el --eval '(ert-run-tests-batch-and-exit "^diff-review-magit-")'
