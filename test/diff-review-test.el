@@ -2323,9 +2323,7 @@ One after a commit starts a new review and leaves the older one alone."
       (other-window 1)
       (find-file (expand-file-name "a.txt" repo))
       ;; An agent's write not reread yet: no question about it.
-      (with-temp-file (buffer-file-name review)
-        (insert-file-contents (buffer-file-name review))
-        (set-file-times (buffer-file-name review) (time-add nil 5)))
+      (set-file-times (buffer-file-name review) (time-add nil 5))
       (diff-review-test--write (expand-file-name "src/b.txt" repo) "two\n")
       (diff-review-test--snapshot repo)
       (should (eq (window-buffer) review))
