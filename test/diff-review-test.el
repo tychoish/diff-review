@@ -2653,7 +2653,9 @@ written: each is said, and leaves no pin, no file and no index."
       (let ((buffer (find-file-noselect (expand-file-name "a.txt" repo))))
         (with-current-buffer buffer (insert "unsaved"))
         (diff-review-test--typing (list ?\C-g) (funcall refused repo 'quit nil))
-        (with-current-buffer buffer (set-buffer-modified-p nil)))
+        (with-current-buffer buffer (set-buffer-modified-p nil))
+        ;; Left visiting a.txt, it would object when the file changes under it.
+        (kill-buffer buffer))
       ;; A review file that cannot be written: its folder is a file, then itself a folder.
       (make-directory (expand-file-name ".git/review/" repo))
       (let ((block (expand-file-name ".git/review/snapshots" repo)))
