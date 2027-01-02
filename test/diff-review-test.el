@@ -1327,8 +1327,11 @@ Redrawing after a write keeps each file's threads in that file."
       (search-forward "\nComments\n")
       (should (looking-at "  review  "))
       (should (string-match-p "Second line\.\n.*claude.*\n.*Thanks\." (buffer-string)))
-      (diff-review-open-at-point)             ; folds the review-wide thread
+      (should (invisible-p (save-excursion (forward-line 1) (point))))
+      (diff-review-open-at-point)             ; expands the review-wide thread
       (should (eq (window-buffer) review))
+      (should-not (invisible-p (save-excursion (forward-line 1) (point))))
+      (diff-review-open-at-point)             ; folds the review-wide thread again
       (should (invisible-p (save-excursion (forward-line 1) (point))))
       (search-forward "  src/b.txt:1  ")
       (beginning-of-line)

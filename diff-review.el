@@ -228,6 +228,8 @@ Without a background of its own, it takes `diff-review-comment's.")
 (defvar-local diff-review--sidebar-width nil "The width of this review's sidebar, in columns.")
 (defvar-local diff-review--inline-removed nil "Whether this review shows removed lines inline.")
 (defvar-local diff-review--threads-open nil "Whether this review draws every thread open.")
+(defvar-local diff-review--comment-sort 'location
+  "How the overview orders comments: `location' or `recent'.")
 
 ;; In a file buffer or the sidebar.
 (defvar-local diff-review--review nil "The review buffer this buffer belongs to.")
@@ -610,6 +612,17 @@ Returns t, as `write-contents-functions' expects."
   "The first line of COMMENT's body."
   (car (split-string (or (gethash "body" comment) "") "\n")))
 
+(defun diff-review--comment-latest-at (comment)
+  "The latest timestamp string across COMMENT and its replies, or nil."
+  (let* ((best (gethash "at" comment))
+         (best-time (and (stringp best) (ignore-errors (date-to-time best)))))
+    (seq-doseq (reply (or (gethash "replies" comment) []))
+      (let* ((at (gethash "at" reply))
+             (time (and (stringp at) (ignore-errors (date-to-time at)))))
+        (when (and time (or (null best-time) (time-less-p best-time time)))
+          (setq best at best-time time))))
+    best))
+
 (defun diff-review--file-comments (path)
   "The comments on PATH, in the review's order."
   (seq-filter (lambda (c) (equal (gethash "path" c) path)) diff-review--comments))
@@ -896,15 +909,18 @@ A directory holding only a directory is merged with it, as in a/b."
         ((diff-review--in-review (diff-review--gone-p)))   ; the summary says so
         (t (insert (propertize "No changes.\n" 'face 'shadow)))))
 
-(defun diff-review--comment-line (comment)
-  "The overview line of COMMENT: where it is, who wrote it, how it starts."
+(defun diff-review--comment-line (comment &optional recent)
+  "The overview line of COMMENT: where it is, who wrote it, how it starts.
+When RECENT is non-nil, include the latest activity timestamp."
   (let* ((path (gethash "path" comment))
          (lines (diff-review--comment-lines comment))
          (resolved (gethash "resolved" comment))
-         (replies (length (or (gethash "replies" comment) []))))
+         (replies (length (or (gethash "replies" comment) [])))
+         (at (and recent (diff-review--comment-latest-at comment))))
     (propertize
      (concat
       "  "
+      (and at (propertize (concat (diff-review--when at) "  ") 'face 'shadow))
       (propertize (cond ((null path) "review")
                         ((null lines) path)
                         ((= (car lines) (cdr lines)) (format "%s:%d" path (car lines)))
@@ -921,14 +937,22 @@ A directory holding only a directory is merged with it, as in a/b."
      'keymap diff-review-file-line-map
      'follow-link t)))
 
-(defun diff-review--insert-comments ()
-  "Insert the comment threads as a section, when there are any.
-Review-wide comments first, then by file in the tree's order, then by line.
-A comment with no lines has its whole thread here, in a section of its own."
-  (when (> (length diff-review--comments) 0)
-    (insert "\n")
-    (magit-insert-section (diff-review-comments)
-      (magit-insert-heading "Comments")
+(defun diff-review--sort-comments (comments)
+  "Return COMMENTS ordered by `diff-review--comment-sort'."
+  (let ((list (append comments nil)))
+    (if (eq diff-review--comment-sort 'recent)
+        (mapcar
+         #'caddr
+         (sort (cl-loop for c in list
+                        for idx from 0
+                        for at = (diff-review--comment-latest-at c)
+                        for time = (and (stringp at) (ignore-errors (date-to-time at)))
+                        collect (list time idx c))
+               (pcase-lambda (`(,ta ,ia ,_) `(,tb ,ib ,_))
+                 (cond ((and ta tb (not (equal ta tb))) (time-less-p tb ta))
+                       (ta (not tb))
+                       (tb nil)
+                       (t (< ia ib))))))
       (let ((key (lambda (c)
                    (let ((path (gethash "path" c)))
                      (list (cond ((null path) -1)
@@ -936,17 +960,44 @@ A comment with no lines has its whole thread here, in a section of its own."
                                  (t most-positive-fixnum))
                            path
                            (or (car (diff-review--comment-lines c)) 0))))))
-        (dolist (entry (sort (mapcar (lambda (c) (cons (funcall key c) c))
-                                     (append diff-review--comments nil))
-                             (pcase-lambda (`((,ia ,pa ,la) . ,_) `((,ib ,pb ,lb) . ,_))
-                               (cond ((/= ia ib) (< ia ib))
-                                     ((not (equal pa pb)) (string< pa pb))
-                                     (t (< la lb))))))
-          (let ((comment (cdr entry)))
-            (magit-insert-section (diff-review-comment (gethash "id" comment))
-              (magit-insert-heading (diff-review--comment-line comment))
-              (unless (diff-review--comment-lines comment)
-                (insert (diff-review--thread-string comment nil nil nil t))))))))))
+        (mapcar #'cdr
+                (sort (mapcar (lambda (c) (cons (funcall key c) c)) list)
+                      (pcase-lambda (`((,ia ,pa ,la) . ,_) `((,ib ,pb ,lb) . ,_))
+                        (cond ((/= ia ib) (< ia ib))
+                              ((not (equal pa pb)) (string< pa pb))
+                              (t (< la lb))))))))))
+
+(defun diff-review--expanded-comments ()
+  "The IDs of currently expanded comment sections in this buffer."
+  (let (ids)
+    (when (bound-and-true-p magit-root-section)
+      (magit-map-sections
+       (lambda (section)
+         (when (and (eq (slot-value section 'type) 'diff-review-comment)
+                    (not (slot-value section 'hidden)))
+           (push (slot-value section 'value) ids)))
+       magit-root-section))
+    ids))
+
+(defun diff-review--insert-comments (&optional expanded)
+  "Insert the comment threads as a section, when there are any.
+Orders by location or latest activity per `diff-review--comment-sort'.
+Every thread starts collapsed unless its ID is in EXPANDED."
+  (when (> (length diff-review--comments) 0)
+    (let ((recent (eq diff-review--comment-sort 'recent)))
+      (insert "\n")
+      (magit-insert-section (diff-review-comments)
+        (magit-insert-heading (if recent "Comments (recent)" "Comments"))
+        (dolist (comment (diff-review--sort-comments diff-review--comments))
+          (let* ((id (gethash "id" comment))
+                 (lines (diff-review--comment-lines comment))
+                 (hide (not (member id expanded)))
+                 (section (magit-insert-section (diff-review-comment id hide)
+                            (magit-insert-heading (diff-review--comment-line comment recent))
+                            (insert (diff-review--thread-string
+                                     comment (car lines) (cdr lines) nil t)))))
+            (when hide
+              (magit-section-hide section))))))))
 
 (defun diff-review--goto-current ()
   "Put point on the current file's line, or the first file."
@@ -962,6 +1013,7 @@ A comment with no lines has its whole thread here, in a section of its own."
 (defun diff-review--render ()
   "Redraw the overview.  The review buffer must be current."
   (let ((inhibit-read-only t)
+        (expanded (diff-review--expanded-comments))
         (n (seq-count (lambda (f) (not (equal (plist-get f :status) " "))) diff-review--files)))
     (erase-buffer)
     (magit-insert-section (diff-review-root)
@@ -984,7 +1036,7 @@ A comment with no lines has its whole thread here, in a section of its own."
                           'face 'shadow)
               "\n")
       (diff-review--insert-files)
-      (diff-review--insert-comments))
+      (diff-review--insert-comments expanded))
     (set-buffer-modified-p nil)
     (diff-review--goto-current)))
 
@@ -1126,6 +1178,56 @@ A file that changed since it was viewed loses its mark."
   (interactive)
   (diff-review--in-review (revert-buffer)))
 
+(defun diff-review--read-head (root)
+  "Read a commit or branch ref in ROOT to set as the review head."
+  (let* ((default-directory root)
+         (refs (split-string
+                (or (diff-review--git-maybe
+                     "for-each-ref" "--format=%(refname:short)"
+                     "refs/heads" "refs/remotes" "refs/tags")
+                    "")
+                "\n" t))
+         (rev (completing-read "Set head to commit or ref: "
+                               (cons "HEAD" refs) nil nil)))
+    (when (string-empty-p rev)
+      (user-error "No revision given"))
+    rev))
+
+;;;###autoload
+(defun diff-review-set-head (head)
+  "Update this review's head to HEAD, a commit or branch ref.
+Preserves comments, replies, unknown JSON keys, and viewed marks for
+unchanged files; changed files lose their viewed mark and threads
+relocate or read outdated on rescan."
+  (interactive
+   (list (diff-review--in-review (diff-review--read-head diff-review--root))))
+  (diff-review--in-review
+    (unless (diff-review--commit-of diff-review--root head)
+      (user-error "Revision %S does not name a commit" head))
+    (unless (verify-visited-file-modtime)
+      (diff-review--revert))
+    (puthash "head" head diff-review--data)
+    (diff-review--write)
+    (diff-review--revert)
+    (message "Review head set to %s" head)))
+
+(defun diff-review-toggle-comment-sort ()
+  "Toggle overview comment ordering between file location and recent activity."
+  (interactive)
+  (diff-review--in-review
+    (let ((id (magit-section-value-if 'diff-review-comment)))
+      (setq diff-review--comment-sort
+            (if (eq diff-review--comment-sort 'recent) 'location 'recent))
+      (diff-review--render)
+      (when-let* ((pos (if id
+                           (diff-review--comment-pos id)
+                         (save-excursion
+                           (goto-char (point-min))
+                           (and (search-forward "\nComments" nil t)
+                                (line-beginning-position))))))
+        (goto-char pos))
+      (message "Comments sorted by %s" diff-review--comment-sort))))
+
 (defun diff-review-approve ()
   "Approve the head as the review shows it, as `diff-review-author'.
 The verdict holds until the head moves past that commit."
@@ -1209,6 +1311,7 @@ the mode its name picks, and back.  Unsaved JSON is saved first, or kept."
   "u" #'diff-review-next-unviewed
   "v" #'diff-review-toggle-viewed
   "g" #'diff-review-refresh
+  "s" #'diff-review-toggle-comment-sort
   "t" #'diff-review-toggle-sidebar
   "w" #'diff-review-comment-review
   "r" #'diff-review-reply
@@ -1990,7 +2093,9 @@ Nil lines, for a comment on the review, name none.  STALE adds the outdated
 mark.  Every row carries the fringe bar the range has, so range and thread
 read as one block.  Bodies fill at the buffer's `fill-column', less the
 margin; the keys are hinted where they are bound, in a file."
-  (let* ((bar (diff-review--fringe-mark 'diff-review-comment))
+  (let* ((bar (if diff-review-file-mode
+                  (diff-review--fringe-mark 'diff-review-comment)
+                ""))
          (width (max 20 (- fill-column 4)))
          (who (lambda (m)
                 (concat (propertize (or (gethash "author" m) "?") 'face 'diff-review-comment-author)
@@ -2486,8 +2591,8 @@ RESET starts from the first hunk of the file."
   "x" #'diff-review-toggle-resolved
   "D" #'diff-review-delete-comment
   "o" #'diff-review-toggle-threads
-  "N" #'diff-review-next-comment
-  "P" #'diff-review-previous-comment
+  "]" #'diff-review-next-comment
+  "[" #'diff-review-previous-comment
   "t" #'diff-review-toggle-sidebar
   "l" #'diff-review-overview
   "?" #'diff-review-menu
