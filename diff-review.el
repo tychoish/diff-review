@@ -2736,7 +2736,7 @@ checked out."
   (let ((root (diff-review--root-here)))
     ;; The main worktree as the root: the file outlives the worktree it was made from.
     (diff-review-find-file (diff-review--branch-file root branch)
-                           (or (diff-review--main-worktree root) root) nil branch))q)
+                           (or (diff-review--main-worktree root) root) nil branch)))
 
 (defun diff-review--base-branch-p (branch base)
   "Non-nil when local BRANCH matches BASE, ignoring an `origin/' prefix."
