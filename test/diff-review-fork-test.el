@@ -135,5 +135,137 @@
     (execute-kbd-macro (kbd (concat diff-review-command-prefix " b")))
     (should (equal (plist-get (diff-review--in-review (diff-review--file)) :path) "src/b.txt"))))
 
+(ert-deftest diff-review-test-multiple-command-prefixes ()
+  "Setting `diff-review-command-prefix' to a list binds every prefix."
+  (let ((prefix diff-review-command-prefix))
+    (unwind-protect
+        (progn
+          (customize-set-variable 'diff-review-command-prefix '("C-c -" "C-c ,"))
+          (should (eq (keymap-lookup diff-review-file-mode-map "C-c - n")
+                      #'diff-review-next-hunk))
+          (should (eq (keymap-lookup diff-review-file-mode-map "C-c , n")
+                      #'diff-review-next-hunk))
+          (should (equal (key-description
+                          (where-is-internal #'diff-review-next-hunk
+                                             diff-review-file-mode-map t))
+                         "C-c - n"))
+          (customize-set-variable 'diff-review-command-prefix nil)
+          (should (equal diff-review-file-mode-map '(keymap))))
+      (customize-set-variable 'diff-review-command-prefix prefix))))
+
+(ert-deftest diff-review-test-viewed-and-next-renders-last-file ()
+  "Marking the last unviewed file via `diff-review-viewed-and-next' redraws lists."
+  (diff-review-test--with-repo
+    (diff-review-test--open repo)
+    (let ((rev (current-buffer)))
+      (diff-review-next-file)
+      (diff-review--follow)
+      (with-current-buffer rev
+        (diff-review--set-viewed (diff-review--file 1) t)
+        (diff-review--render-all))
+      (with-current-buffer (window-buffer)
+        (diff-review-viewed-and-next))
+      (with-current-buffer rev
+        (should (diff-review--viewed-p (diff-review--file 0)))
+        (should (string-match-p "b\\.txt.*✓" (buffer-string)))
+        (should (string-match-p "2/2 viewed" (buffer-string)))
+        (with-current-buffer diff-review--sidebar
+          (should (string-match-p "b\\.txt.*✓" (buffer-string))))))))
+
+(ert-deftest diff-review-test-viewed-and-next-uses-current-file-buffer ()
+  "`diff-review-viewed-and-next' marks the current file buffer even when index differs."
+  (diff-review-test--with-repo
+    (diff-review-test--open repo)
+    (let ((rev (current-buffer)))
+      (diff-review-next-file)           ; index 0: src/b.txt
+      (diff-review--follow)
+      (diff-review-next-file)           ; open a.txt (index 1) so it enters file mode
+      (diff-review--follow)
+      (with-current-buffer rev
+        (setq diff-review--index 0))    ; simulate index diverging from active file buffer
+      (with-current-buffer (find-file-noselect (expand-file-name "a.txt" repo))
+        (diff-review-viewed-and-next))
+      (with-current-buffer rev
+        (should (diff-review--viewed-p (diff-review--file 1)))
+        (should-not (diff-review--viewed-p (diff-review--file 0)))))))
+
+(ert-deftest diff-review-test-quit-saves-modified-review ()
+  "`diff-review-quit' writes a modified review buffer before killing it."
+  (diff-review-test--with-repo
+    (let ((file (expand-file-name "review.json" repo)))
+      (diff-review-test--open repo)
+      (let ((rev (current-buffer)))
+        (puthash "note" "saved-on-quit" diff-review--data)
+        (set-buffer-modified-p t)
+        (diff-review-quit)
+        (should-not (buffer-live-p rev))
+        (with-temp-buffer
+          (insert-file-contents file)
+          (should (string-match-p "saved-on-quit" (buffer-string))))))))
+
+(ert-deftest diff-review-test-comment-review-and-overview-comment-file ()
+  "Top-level review comments and overview file comments are stored cleanly."
+  (diff-review-test--with-repo
+    (diff-review-test--open repo)
+    (cl-letf (((symbol-function 'diff-review--read-body)
+               (lambda (prompt) (format "body for %s" prompt)))
+              ((symbol-function 'completing-read)
+               (lambda (_prompt choices &rest _) (car choices))))
+      (diff-review-comment-review)
+      (diff-review-comment-file))
+    (should (= (length diff-review--comments) 2))
+    (should (null (gethash "path" (aref diff-review--comments 0))))
+    (should (equal (gethash "path" (aref diff-review--comments 1)) "src/b.txt"))
+    (should (null (gethash "lines" (aref diff-review--comments 1))))))
+
+(ert-deftest diff-review-test-goto-file-and-lowercase-approve ()
+  "Lowercase bindings exist for approve and goto-file; menu disables unavailable items."
+  (should (eq (keymap-lookup diff-review-mode-map "a") #'diff-review-approve))
+  (should (eq (keymap-lookup diff-review-file-command-map "i") #'diff-review-approve))
+  (should (eq (keymap-lookup diff-review-mode-map "j") #'diff-review-goto-file))
+  (should (eq (keymap-lookup diff-review-file-command-map "j") #'diff-review-goto-file))
+  (should (eq (keymap-lookup diff-review-mode-map "w") #'diff-review-comment-review))
+  (let ((keys nil))
+    (cl-labels ((walk (node)
+                  (cond
+                   ((and (listp node) (plist-get node :key))
+                    (let ((key (plist-get node :key)))
+                      (should (equal key (downcase key)))
+                      (should-not (member key keys))
+                      (push key keys)))
+                   ((consp node) (walk (car node)) (walk (cdr node)))
+                   ((vectorp node) (mapc #'walk node)))))
+      (walk (get 'diff-review-menu 'transient--layout)))
+    (should (> (length keys) 0)))
+  (diff-review-test--with-repo
+    (diff-review-test--open repo)
+    (should-not (diff-review--has-tip-p))
+    (should-not (diff-review--in-file-p))
+    (should (diff-review--has-files-p))
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (_prompt _choices &rest _) "a.txt")))
+      (diff-review-goto-file))
+    (should (equal (plist-get (diff-review--file) :path) "a.txt"))
+    (with-current-buffer (window-buffer)
+      (should (diff-review--in-file-p)))))
+
+(ert-deftest diff-review-test-default-branch-prefers-origin-main ()
+  "`diff-review-default-branch' prefers upstream / origin/HEAD / origin/main."
+  (diff-review-test--with-repo
+    (diff-review-test--without-git-config
+      (diff-review-test--git "update-ref" "refs/remotes/origin/main" "HEAD")
+      (should (equal (diff-review-default-branch) "origin/main"))
+      (diff-review-test--git "update-ref" "refs/remotes/origin/master" "HEAD")
+      (should (equal (diff-review-default-branch) "origin/main"))
+      (diff-review-test--git "update-ref" "refs/remotes/upstream/main" "HEAD")
+      (diff-review-test--git "remote" "add" "upstream" "https://example.com/repo.git")
+      (diff-review-test--git "branch" "--set-upstream-to=upstream/main" "main")
+      ;; Current branch is main, so upstream/main shares the branch name -> falls back to origin/main.
+      (should (equal (diff-review-default-branch) "origin/main"))
+      ;; On a topic branch tracking upstream/main, upstream/main is selected.
+      (diff-review-test--git "checkout" "-q" "-b" "feat/x")
+      (diff-review-test--git "branch" "--set-upstream-to=upstream/main" "feat/x")
+      (should (equal (diff-review-default-branch) "upstream/main")))))
+
 (provide 'diff-review-fork-test)
 ;;; diff-review-fork-test.el ends here

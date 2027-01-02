@@ -328,17 +328,31 @@ DIRECTORY may be inside the git directory, where a branch's review lives."
 
 (defun diff-review-default-branch ()
   "The default branch of the repository at `default-directory'.
-What origin/HEAD points at, else the first branch of `init.defaultBranch',
-main and master that exists, else main."
-  (or (when-let* ((ref (diff-review--git-maybe
-                        "symbolic-ref" "--short" "refs/remotes/origin/HEAD")))
-        (string-remove-prefix "origin/" ref))
-      (seq-find (lambda (branch)
-                  (diff-review--git-maybe "rev-parse" "--verify" "--quiet"
-                                          (concat "refs/heads/" branch)))
-                (delq nil (list (diff-review--git-maybe "config" "init.defaultBranch")
-                                "main" "master")))
-      "main"))
+Uses the current branch's upstream when it targets a different branch
+name, else `origin/HEAD', `origin/main', `origin/master', then the first
+local branch of `init.defaultBranch', main and master that exists, else
+`origin/main' when an origin remote exists or main."
+  (let* ((branch (diff-review--git-maybe "symbolic-ref" "--short" "--quiet" "HEAD"))
+         (upstream (and branch
+                        (diff-review--git-maybe
+                         "rev-parse" "--abbrev-ref" "--symbolic-full-name" "@{upstream}"))))
+    (or (and upstream
+             (not (equal upstream (concat "origin/" branch)))
+             (not (string-suffix-p (concat "/" branch) upstream))
+             upstream)
+        (diff-review--git-maybe "symbolic-ref" "--short" "refs/remotes/origin/HEAD")
+        (seq-find (lambda (ref)
+                    (diff-review--git-maybe "rev-parse" "--verify" "--quiet"
+                                            (concat "refs/remotes/" ref)))
+                  '("origin/main" "origin/master"))
+        (seq-find (lambda (branch)
+                    (diff-review--git-maybe "rev-parse" "--verify" "--quiet"
+                                            (concat "refs/heads/" branch)))
+                  (delq nil (list (diff-review--git-maybe "config" "init.defaultBranch")
+                                  "main" "master")))
+        (if (diff-review--git-maybe "remote" "get-url" "origin")
+            "origin/main"
+          "main"))))
 
 (defun diff-review--default-base (root)
   "The base of a new review of the repository at ROOT."
@@ -1068,8 +1082,20 @@ A comment on the review as a whole is drawn here, so it folds too."
   (diff-review--in-review
     (diff-review--open (if diff-review--index (max 0 (1- diff-review--index)) 0))))
 
+(defun diff-review-goto-file ()
+  "Jump to a file in the review via `completing-read'."
+  (interactive)
+  (diff-review--in-review
+    (let* ((paths (mapcar (lambda (f) (plist-get f :path))
+                          (append diff-review--files nil)))
+           (_ (unless paths (user-error "The review has no files")))
+           (path (completing-read "Go to file: " paths nil t))
+           (i (diff-review--file-index path)))
+      (when i (diff-review--open i)))))
+
 (defun diff-review-next-unviewed ()
-  "Show the next file that is not viewed, wrapping around."
+  "Show the next file that is not viewed, wrapping around.
+Returns non-nil when an unviewed file was opened, nil when all are viewed."
   (interactive)
   (diff-review--in-review
     (let* ((n (length diff-review--files))
@@ -1078,12 +1104,16 @@ A comment on the review as a whole is drawn here, so it folds too."
                        for j = (mod (+ from k) n)
                        unless (diff-review--viewed-p (diff-review--file j))
                        return j)))
-      (if i (diff-review--open i) (message "Every file is viewed")))))
+      (if i
+          (progn (diff-review--open i) t)
+        (message "Every file is viewed")
+        nil))))
 
 (defun diff-review-toggle-viewed ()
   "Toggle the viewed mark of the file at point, or of the file shown."
   (interactive)
-  (let ((i (diff-review--index-at-point)))
+  (let ((i (or (diff-review--index-at-point)
+               (and diff-review-file-mode (diff-review--this-index)))))
     (diff-review--in-review
       (let ((file (or (diff-review--file (or i diff-review--index))
                       (user-error "No file to mark"))))
@@ -1115,9 +1145,13 @@ The threads say which; the verdict holds until the head moves past that commit."
                                  (user-error "Not in a review"))))
 
 (defun diff-review-quit ()
-  "End the review: its buffer, sidebar and decorations go, as does what it showed."
+  "End the review: save if modified, then close its buffer and decorations."
   (interactive)
-  (kill-buffer (diff-review--in-review (current-buffer))))
+  (let ((review (diff-review--in-review (current-buffer))))
+    (with-current-buffer review
+      (when (buffer-modified-p)
+        (save-buffer)))
+    (kill-buffer review)))
 
 (defun diff-review-toggle-sidebar ()
   "Show or hide this review's sidebar."
@@ -1171,13 +1205,16 @@ the mode its name picks, and back.  Unsaved JSON is saved first, or kept."
   "RET" #'diff-review-open-at-point
   "n" #'diff-review-next-file
   "p" #'diff-review-previous-file
+  "j" #'diff-review-goto-file
   "u" #'diff-review-next-unviewed
   "v" #'diff-review-toggle-viewed
   "g" #'diff-review-refresh
   "t" #'diff-review-toggle-sidebar
+  "w" #'diff-review-comment-review
   "r" #'diff-review-reply
   "x" #'diff-review-toggle-resolved
   "D" #'diff-review-delete-comment
+  "a" #'diff-review-approve
   "A" #'diff-review-approve
   "C" #'diff-review-request-changes
   "?" #'diff-review-menu
@@ -2143,14 +2180,32 @@ A region ending at the start of a line stops before it."
     (deactivate-mark)
     (diff-review--in-review (diff-review--add-comment path lines blob body))))
 
-(defun diff-review-comment-file ()
-  "Comment on the current file as a whole."
+(defun diff-review-comment-file (&optional path)
+  "Comment on PATH as a whole.
+Interactively, uses the current file buffer, the file at point in the
+overview or sidebar, or prompts among the review's files."
   (interactive)
-  (unless diff-review-file-mode (user-error "Not in a file under review"))
-  (let* ((path diff-review--file-path)
-         (body (diff-review--read-body (format "Comment on %s" path))))
+  (let* ((file-path
+          (or path
+              (and diff-review-file-mode diff-review--file-path)
+              (when-let* ((i (diff-review--index-at-point)))
+                (diff-review--in-review
+                  (plist-get (diff-review--file i) :path)))
+              (diff-review--in-review
+                (let ((paths (mapcar (lambda (f) (plist-get f :path))
+                                     (append diff-review--files nil))))
+                  (unless paths (user-error "The review has no files"))
+                  (completing-read "Comment on file: " paths nil t)))))
+         (body (diff-review--read-body (format "Comment on %s" file-path))))
     (deactivate-mark)
-    (diff-review--in-review (diff-review--add-comment path nil nil body))))
+    (diff-review--in-review (diff-review--add-comment file-path nil nil body))))
+
+(defun diff-review-comment-review ()
+  "Add a top-level comment on the review as a whole."
+  (interactive)
+  (let ((body (diff-review--read-body "Comment on review")))
+    (deactivate-mark)
+    (diff-review--in-review (diff-review--add-comment nil nil nil body))))
 
 (defun diff-review--comment-pos (id)
   "Position of comment ID's heading in the overview, or nil."
@@ -2367,9 +2422,11 @@ shares is shown once, in front."
 (defun diff-review-viewed-and-next ()
   "Mark this file viewed and show the next unviewed one."
   (interactive)
-  (diff-review--in-review
-    (diff-review--set-viewed (diff-review--this-file) t)
-    (diff-review-next-unviewed)))
+  (let ((file (when diff-review-file-mode (diff-review--this-file))))
+    (diff-review--in-review
+      (diff-review--set-viewed (or file (diff-review--file)) t)
+      (unless (diff-review-next-unviewed)
+        (diff-review--render-all)))))
 
 (defun diff-review-toggle-focus ()
   "Fold or unfold the unchanged lines of this file."
@@ -2417,7 +2474,10 @@ RESET starts from the first hunk of the file."
   "p" #'diff-review-previous-hunk
   "f" #'diff-review-next-file
   "b" #'diff-review-previous-file
+  "j" #'diff-review-goto-file
+  "u" #'diff-review-next-unviewed
   "v" #'diff-review-viewed-and-next
+  "i" #'diff-review-approve
   "d" #'diff-review-toggle-inline-removed
   "z" #'diff-review-toggle-focus
   "c" #'diff-review-comment
@@ -2433,36 +2493,61 @@ RESET starts from the first hunk of the file."
   "?" #'diff-review-menu
   "q" #'diff-review-quit)
 
+(defun diff-review--in-file-p ()
+  "Non-nil when the current buffer is a file under review."
+  (and diff-review-file-mode t))
+
+(defun diff-review--has-review-p ()
+  "Non-nil when the current buffer belongs to a live review."
+  (and (diff-review--review-buffer) t))
+
+(defun diff-review--has-files-p ()
+  "Non-nil when the current review lists at least one file."
+  (and-let* ((review (diff-review--review-buffer)))
+    (> (length (buffer-local-value 'diff-review--files review)) 0)))
+
+(defun diff-review--has-tip-p ()
+  "Non-nil when the current review has a commit tip for a verdict."
+  (and-let* ((review (diff-review--review-buffer)))
+    (and (buffer-local-value 'diff-review--tip review) t)))
+
+(defun diff-review--has-thread-at-point-p ()
+  "Non-nil when point is on a comment thread."
+  (if (derived-mode-p 'diff-review-mode)
+      (and (magit-section-value-if 'diff-review-comment) t)
+    (and diff-review-file-mode (diff-review--threads-at-point) t)))
+
 (transient-define-prefix diff-review-menu ()
   "Transient menu for diff-review commands."
   [["Navigate"
-    ("n" "Next hunk" diff-review-next-hunk)
-    ("p" "Previous hunk" diff-review-previous-hunk)
-    ("f" "Next file" diff-review-next-file)
-    ("b" "Previous file" diff-review-previous-file)
-    ("u" "Next unviewed" diff-review-next-unviewed)
-    ("l" "Overview" diff-review-overview)
-    ("N" "Next thread" diff-review-next-comment)
-    ("P" "Previous thread" diff-review-previous-comment)]
+    ("n" "Next hunk" diff-review-next-hunk :inapt-if-not diff-review--in-file-p)
+    ("p" "Previous hunk" diff-review-previous-hunk :inapt-if-not diff-review--in-file-p)
+    ("f" "Next file" diff-review-next-file :inapt-if-not diff-review--has-files-p)
+    ("b" "Previous file" diff-review-previous-file :inapt-if-not diff-review--has-files-p)
+    ("j" "Jump to file" diff-review-goto-file :inapt-if-not diff-review--has-files-p)
+    ("u" "Next unviewed" diff-review-next-unviewed :inapt-if-not diff-review--has-files-p)
+    ("l" "Overview" diff-review-overview :inapt-if-not diff-review--in-file-p)]
    ["Review"
-    ("v" "Toggle viewed" diff-review-toggle-viewed)
-    ("V" "Viewed and next" diff-review-viewed-and-next)
-    ("g" "Refresh" diff-review-refresh)
-    ("A" "Approve" diff-review-approve)
-    ("C" "Request changes" diff-review-request-changes)]
+    ("v" "Toggle viewed" diff-review-toggle-viewed :inapt-if-not diff-review--has-files-p)
+    ("g" "Refresh" diff-review-refresh :inapt-if-not diff-review--has-review-p)
+    ("a" "Approve" diff-review-approve :inapt-if-not diff-review--has-tip-p)
+    ("e" "Request changes" diff-review-request-changes :inapt-if-not diff-review--has-tip-p)]
    ["Comments"
-    ("c" "Comment on line/region" diff-review-comment)
-    ("F" "Comment on file" diff-review-comment-file)
-    ("r" "Reply to thread" diff-review-reply)
-    ("x" "Resolve/reopen thread" diff-review-toggle-resolved)
-    ("D" "Delete thread" diff-review-delete-comment)
-    ("o" "Toggle threads" diff-review-toggle-threads)]
+    ("c" "Comment on line/region" diff-review-comment :inapt-if-not diff-review--in-file-p)
+    ("i" "Comment on file" diff-review-comment-file :inapt-if-not diff-review--has-files-p)
+    ("w" "Comment on review" diff-review-comment-review :inapt-if-not diff-review--has-review-p)
+    ("r" "Reply to thread" diff-review-reply :inapt-if-not diff-review--has-thread-at-point-p)
+    ("x" "Resolve/reopen thread" diff-review-toggle-resolved :inapt-if-not diff-review--has-thread-at-point-p)
+    ("k" "Delete thread" diff-review-delete-comment :inapt-if-not diff-review--has-thread-at-point-p)
+    ("o" "Toggle threads" diff-review-toggle-threads :inapt-if-not diff-review--has-review-p)
+    ("h" "Next thread" diff-review-next-comment :inapt-if-not diff-review--in-file-p)
+    ("m" "Previous thread" diff-review-previous-comment :inapt-if-not diff-review--in-file-p)]
    ["View"
-    ("z" "Toggle focus" diff-review-toggle-focus)
-    ("d" "Toggle removed lines" diff-review-toggle-inline-removed)
-    ("t" "Toggle sidebar" diff-review-toggle-sidebar)
-    ("J" "Toggle raw JSON" diff-review-toggle-raw)
-    ("q" "Quit review" diff-review-quit)]])
+    ("z" "Toggle focus" diff-review-toggle-focus :inapt-if-not diff-review--in-file-p)
+    ("d" "Toggle removed lines" diff-review-toggle-inline-removed :inapt-if-not diff-review--in-file-p)
+    ("t" "Toggle sidebar" diff-review-toggle-sidebar :inapt-if-not diff-review--has-review-p)
+    ("s" "Toggle raw JSON" diff-review-toggle-raw :inapt-if-not diff-review--has-review-p)
+    ("q" "Quit review" diff-review-quit :inapt-if-not diff-review--has-review-p)]])
 
 (defvar diff-review-file-mode-map (make-sparse-keymap)
   "Keymap for `diff-review-file-mode'.
@@ -2472,15 +2557,18 @@ It holds `diff-review-file-command-map' under `diff-review-command-prefix'.")
 ;; character belong to the user and the major mode, C-c and punctuation to
 ;; minor modes, so the commands sit under one such key.
 (defcustom diff-review-command-prefix "C-c _"
-  "Prefix key for the commands of `diff-review-file-mode'.
+  "Prefix key or list of prefix keys for `diff-review-file-mode'.
 Nil binds no keys: bind `diff-review-file-command-map' or the commands
-yourself."
-  :type '(choice (const :tag "No keys" nil) key)
+yourself.  When given a list, the first prefix is preferred in hints."
+  :type '(choice (const :tag "No keys" nil)
+                 key
+                 (repeat key))
   :set (lambda (symbol value)
          (set-default symbol value)
          (setcdr diff-review-file-mode-map nil)
-         (when value
-           (keymap-set diff-review-file-mode-map value diff-review-file-command-map))))
+         ;; Reverse so the first listed prefix sits first in the keymap for hints.
+         (dolist (prefix (if (listp value) (reverse value) (list value)))
+           (keymap-set diff-review-file-mode-map prefix diff-review-file-command-map))))
 
 (defun diff-review--before-major-mode ()
   "Turn the review off before a major mode change kills its state.
@@ -2648,14 +2736,19 @@ checked out."
   (let ((root (diff-review--root-here)))
     ;; The main worktree as the root: the file outlives the worktree it was made from.
     (diff-review-find-file (diff-review--branch-file root branch)
-                           (or (diff-review--main-worktree root) root) nil branch)))
+                           (or (diff-review--main-worktree root) root) nil branch))q)
+
+(defun diff-review--base-branch-p (branch base)
+  "Non-nil when local BRANCH matches BASE, ignoring an `origin/' prefix."
+  (or (equal branch base)
+      (equal branch (string-remove-prefix "origin/" base))))
 
 (defun diff-review--other-branches (root base)
   "The branches the worktrees other than ROOT have checked out, BASE left out.
 Only branches that exist: a worktree's unborn branch has nothing to review."
   (let ((here (file-truename root)))
     (seq-filter (lambda (branch)
-                  (and (not (equal branch base))
+                  (and (not (diff-review--base-branch-p branch base))
                        (let ((default-directory root))
                          (diff-review--git-maybe "rev-parse" "--verify" "--quiet"
                                                  (concat "refs/heads/" branch)))))
@@ -2676,7 +2769,7 @@ interactively a prefix argument, always pick."
          (branch (let ((default-directory root))
                    (diff-review--git-maybe "symbolic-ref" "--short" "--quiet" "HEAD"))))
     (cond (pick (call-interactively #'diff-review-branch))
-          ((and branch (not (equal branch base))) (diff-review-branch branch))
+          ((and branch (not (diff-review--base-branch-p branch base))) (diff-review-branch branch))
           (t (pcase (diff-review--other-branches root base)
                ('nil (user-error "No branch to review: no other worktree has one checked out"))
                (`(,only) (diff-review-branch only))

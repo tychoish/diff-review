@@ -940,7 +940,7 @@ the hunks keep their overlays, removed lines and moves."
       (diff-review-test--git "update-ref" "refs/remotes/origin/develop" "HEAD")
       (diff-review-test--git "symbolic-ref" "refs/remotes/origin/HEAD"
                              "refs/remotes/origin/develop")
-      (should (equal (diff-review-default-branch) "develop")))))
+      (should (equal (diff-review-default-branch) "origin/develop")))))
 
 (ert-deftest diff-review-test-new-review-on-master ()
   "Without a remote, a repository on master is reviewed against master."
